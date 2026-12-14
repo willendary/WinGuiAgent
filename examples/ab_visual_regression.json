@@ -1,0 +1,41 @@
+{
+  "name": "ab_build_visual_regression",
+  "continue_on_error": false,
+  "vars": {
+    "APP_EXE": "C:\\Builds\\Current\\MeuApp.exe"
+  },
+  "steps": [
+    {
+      "label": "Abrir build alvo",
+      "action": "start",
+      "exe_path": "${APP_EXE}",
+      "sandbox": "tempdir",
+      "auto_wait_s": 5.0,
+      "wait_s": 2.0,
+      "capture": true
+    },
+    {
+      "label": "Aguardar janela estabilizar",
+      "action": "wait",
+      "stable": true,
+      "stable_duration_s": 0.6,
+      "timeout_s": 10
+    },
+    {
+      "label": "Capturar tela inicial limpa para comparacao A/B",
+      "action": "inspect",
+      "capture": true,
+      "annotate": false
+    },
+    {
+      "label": "Verificar ausencia de hang",
+      "action": "assert",
+      "kind": "no_hang"
+    },
+    {
+      "label": "Verificar ausencia de crash",
+      "action": "assert",
+      "kind": "no_crash"
+    }
+  ]
+}

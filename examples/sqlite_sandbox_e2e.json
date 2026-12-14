@@ -1,0 +1,40 @@
+{
+  "name": "sqlite_sandbox_validation_flow",
+  "continue_on_error": false,
+  "vars": {
+    "APP_EXE": "C:\\Path\\To\\MyApp.exe",
+    "SOURCE_SQLITE": "C:\\Path\\To\\dados.db"
+  },
+  "steps": [
+    {
+      "label": "Iniciar app em copia descartavel do banco SQLite",
+      "action": "start",
+      "exe_path": "${APP_EXE}",
+      "sandbox": "sqlite",
+      "sqlite_db": "${SOURCE_SQLITE}",
+      "auto_wait_s": 5.0,
+      "wait_s": 2.0
+    },
+    {
+      "label": "Inspecionar tela principal com SoM e OCR",
+      "action": "inspect",
+      "annotate": true,
+      "ocr_enrich": true
+    },
+    {
+      "label": "Consultar banco descartavel antes da operacao",
+      "action": "query",
+      "sql": "SELECT COUNT(*) AS total FROM sqlite_master WHERE type='table'"
+    },
+    {
+      "label": "Garantir ausencia de crash e hang",
+      "action": "assert",
+      "kind": "no_crash",
+      "check_hang": true
+    },
+    {
+      "label": "Encerrar e descartar copia temporaria",
+      "action": "stop"
+    }
+  ]
+}

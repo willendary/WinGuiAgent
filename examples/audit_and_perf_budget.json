@@ -1,0 +1,58 @@
+{
+  "name": "audit_responsive_a11y_and_perf",
+  "continue_on_error": true,
+  "vars": {
+    "APP_EXE": "notepad.exe"
+  },
+  "steps": [
+    {
+      "label": "Iniciar aplicacao com Auto-Wait",
+      "action": "start",
+      "exe_path": "${APP_EXE}",
+      "auto_wait_s": 5.0,
+      "wait_s": 1.5
+    },
+    {
+      "label": "Aguardar estabilizacao visual",
+      "action": "wait",
+      "stable": true,
+      "timeout_s": 8
+    },
+    {
+      "label": "Auditar layout visual sem baseline",
+      "action": "assert",
+      "kind": "layout_clean",
+      "use_ocr": true
+    },
+    {
+      "label": "Auditar responsividade em 2 viewports",
+      "action": "assert",
+      "kind": "responsive_clean",
+      "viewports": [[1024, 768], [1280, 720]]
+    },
+    {
+      "label": "Auditar acessibilidade e Tab-Order",
+      "action": "assert",
+      "kind": "a11y_clean",
+      "max_tabs": 20
+    },
+    {
+      "label": "Validar orcamento de RAM e handles GDI/USER",
+      "action": "assert",
+      "kind": "perf_budget",
+      "max_ram_mb": 512,
+      "max_gdi_handles": 1000,
+      "max_user_handles": 500
+    },
+    {
+      "label": "Confirmar ausencia de travamentos e crashes",
+      "action": "assert",
+      "kind": "no_crash",
+      "check_hang": true
+    },
+    {
+      "label": "Encerrar sessao",
+      "action": "stop"
+    }
+  ]
+}

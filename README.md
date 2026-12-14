@@ -11,9 +11,12 @@
 
 ## Documentação Completa
 
-- **[Guia Completo de Uso (`docs/USAGE.md`)](docs/USAGE.md)** — CLI interativa, multi-sessões, comparador A/B de builds, cenários JSON, gravador v2, `pytest` plugin, integração MCP (Antigravity/OpenCode/Cursor), sandboxes e troubleshooting.
-- **[Arquitetura Técnica (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — internals do backend Win32/UIA, Auto-Wait, captura Direct3D11 WGC ocluída, Desktop Isolado, diagnósticos UIPI/RAM/GDI, OCR persistente, SSIM/anti-shift, FFT multi-escala/alpha, Visual/Responsive/A11y Auditors e extensibilidade.
-- **[Referência de API HTTP & MCP (`docs/API_REFERENCE.md`)](docs/API_REFERENCE.md)** — contrato completo dos endpoints REST do daemon multi-sessão e das 37 ferramentas MCP JSON-RPC 2.0.
+- **[Guia Completo de Uso (`docs/USAGE.md`)](docs/USAGE.md)** — CLI interativa, `wga doctor`, multi-sessões, comparador A/B de builds, cenários JSON, gravador v2, `pytest` plugin, integração MCP, sandboxes e troubleshooting.
+- **[Arquitetura Técnica (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — internals Win32/UIA, Auto-Wait, captura Direct3D11 WGC ocluída, Job Objects, Desktop Isolado, diagnósticos UIPI/RAM/GDI/NTSTATUS, OCR persistente, SSIM/anti-shift, FFT e contratos tipados.
+- **[Referência de API HTTP & MCP (`docs/API_REFERENCE.md`)](docs/API_REFERENCE.md)** — endpoints REST endurecidos (Bearer auth, anti-CSRF, `DELETE /sessions/<nome>`) e protocolo MCP (37 tools, Resources e Prompts).
+- **[Segurança e Hardening (`docs/SECURITY.md`)](docs/SECURITY.md)** & **[Política (`SECURITY.md`)](SECURITY.md)** — modos de segurança (`read_only`, `test_sandbox`, `interactive`, `admin`), proteção anti-CSRF/DNS rebinding, contenção de escrita e redação de segredos.
+- **[Guia de Integração com IA (`docs/AI_INTEGRATION.md`)](docs/AI_INTEGRATION.md)** — padrões econômicos de tokens, MCP Resources/Prompts e tratamento de erros estruturados.
+- **[Extensibilidade e Plugins (`docs/PLUGINS.md`)](docs/PLUGINS.md)** · **[Contribuição (`CONTRIBUTING.md`)](CONTRIBUTING.md)** · **[Changelog (`CHANGELOG.md`)](CHANGELOG.md)**
 
 ---
 
@@ -41,8 +44,9 @@
 ```powershell
 git clone https://github.com/willendary/WinGuiAgent.git
 cd WinGuiAgent
-python -m pip install -e . --no-build-isolation --no-deps
+python -m pip install -e ".[gpu]" --no-build-isolation --no-deps
 win-gui-agent --version
+wga doctor
 ```
 
 ---

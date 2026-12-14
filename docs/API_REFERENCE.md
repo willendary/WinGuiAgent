@@ -2,9 +2,10 @@
 
 ## 1. Daemon HTTP Local (`win-gui-agent serve`)
 
-Escuta por padrão em `http://127.0.0.1:18765` (`--port`).
-Todas as rotas suportam **múltiplas sessões concorrentes** passando `"session": "<nome>"` no body JSON (ou `?session=<nome>` nas rotas `GET`). Quando omitido, usa a sessão `"default"`.
-Erros retornam HTTP `500` com `{"error": "...", "error_type": "..."}`.
+Escuta por padrão em `http://127.0.0.1:18765` (`--host`, `--port`).
+Proteções ativas: anti-CSRF (`Content-Type: application/json` + `Origin`), anti-DNS rebinding (`Host`), autenticação Bearer (`--auth-token` / `WINGUI_AUTH_TOKEN`, obrigatória fora de loopback), limite de payload (`413`), contenção de escrita (`403`) e modos de segurança (`--security-mode`).
+Todas as rotas suportam **múltiplas sessões concorrentes** passando `"session": "<nome>"` no body JSON (ou `?session=<nome>` nas rotas `GET`). Apenas `/start` e `/attach` criam novas sessões nomeadas; `GET` em sessão inexistente retorna HTTP `404` (`SESSION_NOT_FOUND`).
+Erros retornam status HTTP semântico (`400`/`401`/`403`/`404`/`408`/`409`/`413`/`415`/`429`/`500`) com `{"error": "...", "error_type": "...", "error_code": "...", "http_status": ..., "retryable": bool}`.
 
 ### Endpoints `GET`
 
@@ -59,12 +60,13 @@ Auto-Wait: `timeout_s` (sobrescreve `auto_wait_s` da sessão).
 | `POST /find-image` | `session`, `template`, `threshold`, `max_matches`, `multi_scale`, `scales` | FFT NCC multi-escala com alpha mask RGBA. |
 | `POST /diff` | `session`, `baseline`, `max_diff_ratio`, `channel_tolerance`, `max_shift_px`, `min_ssim`, `auto_mask_dynamic`, `ignore_rects`, `out_path` | Diff perceptual SSIM + anti-shift + 3-painéis PNG. |
 | `POST /wait` | `session`, seletores, `gone`, `stable`, `change`, `control_name`, `text`, `threshold`, `stable_duration_s`, `timeout_s`, `poll_s` | Espera inteligente por estado ou estabilidade visual. |
-| `POST /assert` | `session`, `kind` (`window_exists`, `window_gone`, `control_exists`, `control_text`, `control_enabled`, `text_visible`, `visual_match`, `template_match`, `layout_clean`, `responsive_clean`, `a11y_clean`, `perf_budget`, `no_crash`) | Avalia 13 tipos de asserções. |
+| `POST /assert` | `session`, `kind` (`window_exists`, `window_gone`, `control_exists`, `control_text`, `control_enabled`, `text_visible`, `visual_match`, `template_match`, `layout_clean`, `responsive_clean`, `a11y_clean`, `perf_budget`, `no_crash`, `no_hang`) | Avalia 14 tipos de asserções. |
 | `POST /crash` | `session` | Detecta crashes (`madExcept`, `WerFault.exe`, diálogos de exceção). |
 | `POST /madexcept` | `session` | Retrocompatível: captura abas do `madExcept`. |
 | `POST /query` | `session`, `sql` | Executa SQL via sandbox (`sqlite` ou `firebird_sky`). |
 | `POST /export-scenario` | `session`, `name`, `out_path`, `append_no_crash` | Exporta passos gravados para JSON executável. |
 | `POST /prune` | `max_age_hours`, `dry_run` | Remove pastas temporárias/sandboxes órfãs antigas no `%TEMP%`. |
+| `DELETE /sessions/<nome>` | — | Encerra a sessão nomeada, fecha a thread STA e limpa recursos/sandbox. |
 | `POST /stop` | `session`, `kill_attached`, `shutdown_daemon` | Limpa processo/sandbox/desktop, finaliza `session.gif`, gera `replay.html` e encerra daemon se solicitado. |
 
 ---
@@ -74,9 +76,11 @@ Auto-Wait: `timeout_s` (sobrescreve `auto_wait_s` da sessão).
 - **Transporte:** JSON-RPC 2.0 delimitado por `\n` sobre `stdin`/`stdout` em **UTF-8**.
 - **Versão do protocolo:** `2024-11-05`.
 - **Métodos suportados:**
-  - `initialize` → `serverInfo: {"name": "win-gui-agent", "version": "1.0.0"}` e `capabilities: {"tools": {}}`.
-  - `notifications/initialized`, `ping`, `resources/list`, `prompts/list`.
-  - `tools/list` → **37 ferramentas `gui_*`** (todas as operações de sessão aceitam o parâmetro opcional `session`).
+  - `initialize` → `serverInfo: {"name": "win-gui-agent", "version": "1.0.0"}` e `capabilities: {"tools": {}, "resources": {}, "prompts": {}}`.
+  - `notifications/initialized`, `ping`.
+  - `tools/list` → **37 ferramentas `gui_*`** com validação automática contra `inputSchema` (retornando `error_code: "INVALID_ARGUMENT"`).
+  - `resources/list`, `resources/templates/list`, `resources/read` → `wga://sessions`, `wga://policy`, `wga://session/{name}/health|events|perf`.
+  - `prompts/list`, `prompts/get` → `audit-screen`, `investigate-failure`, `compare-builds`, `exploratory-qa`.
   - `tools/call` → retorna:
     - Bloco 1 (`type: "text"`): JSON da resposta (em `lean=true`, mantém `elements_compact` e `delta`).
-    - Bloco 2 (`type: "image"`, `mimeType: "image/png"`): imagem em base64 (prioridade: `lint_png` → `diff_png` → `annotated_screenshot` → `screenshot`), redimensionada para `max_image_width=1280` com `mcp_image_scale`.
+    - Bloco 2 (`type: "image"`, `mimeType: "image/png"` ou `"image/jpeg"` adaptativo se exceder teto de bytes): imagem em base64 redimensionada para `max_image_width=1280` com `mcp_image_scale`.
