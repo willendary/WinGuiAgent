@@ -480,23 +480,16 @@ class VirtualExecutionAndSandboxTests(unittest.TestCase):
         self.assertIsNone(map_tk_key_event("Control_L", "", 0))
 
     def test_backspace_wm_char_and_click_first_false_and_viewer_controls(self) -> None:
-        # Native DevExpress/Win32 Edit must receive WM_CHAR(0x08) on BACK
-        with patch("win_gui_agent.win32_backend.get_class_name", return_value="TcxCustomInnerTextEdit"):
-            with patch("win_gui_agent.win32_backend.focus_window_control"):
-                with patch("win_gui_agent.win32_backend.u32.PostMessageW") as m_post:
-                    send_key(777, "BACK", input_mode="background")
-                    msgs = [(c.args[1], c.args[2]) for c in m_post.call_args_list]
-                    self.assertIn((WM_KEYDOWN, 0x08), msgs)
-                    self.assertIn((WM_CHAR, 0x08), msgs)
-
-        # TkChild must NOT receive raw WM_CHAR(0x08) (which would insert '\x08')
-        with patch("win_gui_agent.win32_backend.get_class_name", return_value="TkChild"):
-            with patch("win_gui_agent.win32_backend.focus_window_control"):
-                with patch("win_gui_agent.win32_backend.u32.PostMessageW") as m_post:
-                    send_key(778, "BACK", input_mode="background")
-                    msgs = [(c.args[1], c.args[2]) for c in m_post.call_args_list]
-                    self.assertIn((WM_KEYDOWN, 0x08), msgs)
-                    self.assertNotIn((WM_CHAR, 0x08), msgs)
+        # BACK must post exactly one WM_KEYDOWN(VK_BACK) and NO extra WM_CHAR(0x08):
+        # the target's TranslateMessage already synthesizes WM_CHAR (otherwise Backspace deletes twice).
+        for cls_name in ("TcxCustomInnerTextEdit", "Edit", "TkChild"):
+            with patch("win_gui_agent.win32_backend.get_class_name", return_value=cls_name):
+                with patch("win_gui_agent.win32_backend.focus_window_control"):
+                    with patch("win_gui_agent.win32_backend.u32.PostMessageW") as m_post:
+                        send_key(777, "BACK", input_mode="background")
+                        msgs = [(c.args[1], c.args[2]) for c in m_post.call_args_list]
+                        self.assertEqual(msgs.count((WM_KEYDOWN, 0x08)), 1)
+                        self.assertNotIn((WM_CHAR, 0x08), msgs)
 
         # click_first=False must skip _post_mouse_click so text caret stays in exact position
         with patch("win_gui_agent.win32_backend.get_rect", return_value=(0, 0, 200, 30)):

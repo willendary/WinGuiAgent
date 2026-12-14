@@ -1353,14 +1353,9 @@ def send_key(target_hwnd: int, key: str, input_mode: str = "background", no_stea
 
     for m in mods:
         u32.PostMessageW(target_hwnd, WM_KEYDOWN, MODIFIER_VKS[m], 0)
+    # Note: never post an extra WM_CHAR here. Target message loops (Win32/Delphi VCL/WinForms) call
+    # TranslateMessage on the posted WM_KEYDOWN, which already generates WM_CHAR(0x08) for Backspace.
     u32.PostMessageW(target_hwnd, down_msg, vk, alt_bit)
-    # Native Win32/Delphi/DevExpress Edit controls process Backspace/Space on WM_CHAR (not WM_KEYDOWN alone).
-    # Avoid sending WM_CHAR(0x08) to TkChild/custom engines that already erase on WM_KEYDOWN.
-    if not mods and vk in (0x08, 0x20):
-        cls_l = get_class_name(target_hwnd).lower()
-        is_native_edit = any(k in cls_l for k in ("edit", "memo", "richedit", "scintilla", "combobox")) and "tk" not in cls_l
-        if is_native_edit:
-            u32.PostMessageW(target_hwnd, WM_CHAR, vk, 0)
     time.sleep(0.02)
     u32.PostMessageW(target_hwnd, up_msg, vk, 0xC0000001 | alt_bit)
     for m in reversed(mods):
