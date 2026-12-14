@@ -332,7 +332,7 @@ def record_human_session(
 
                 ch = _vk_to_char(vk, shift_down)
                 if ch is not None:
-                    if is_focused_password_control(fg):
+                    if is_focused_password_control(fg_hwnd):
                         typed_is_secret = True
                     typed_buf.append(ch)
             time.sleep(poll_s)
