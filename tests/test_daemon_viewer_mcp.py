@@ -175,7 +175,8 @@ class DaemonViewerAndMcpTests(unittest.TestCase):
             self.assertEqual(len(lines), 3)
             self.assertEqual(lines[0]["id"], 1)
             self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "win-gui-agent")
-            self.assertGreaterEqual(len(lines[1]["result"]["tools"]), 20)
+            self.assertEqual(lines[0]["result"]["serverInfo"]["version"], "0.3.0")
+            self.assertGreaterEqual(len(lines[1]["result"]["tools"]), 28)
             self.assertEqual(lines[2]["id"], 3)
             self.assertFalse(lines[2]["result"]["isError"])
 

@@ -1,13 +1,21 @@
 # -*- coding: utf-8 -*-
-"""Visual & functional assertion engine for automated GUI verification."""
+"""Visual & functional assertion engine (window, control, text/OCR, perceptual diff/SSIM, template, layout lint, no-crash)."""
 from __future__ import annotations
 
 import pathlib
+import time
 from typing import Any, TYPE_CHECKING
 
 from win_gui_agent.crash import detect_crashes_in_windows
 from win_gui_agent.grounding import collect_elements, resolve_element
-from win_gui_agent.vision import compare_images, find_template_in_image, find_text_in_ocr, run_windows_ocr
+from win_gui_agent.linter import lint_window_layout
+from win_gui_agent.vision import (
+    compare_images,
+    detect_dynamic_rects,
+    find_template_in_image,
+    find_text_in_ocr,
+    run_windows_ocr,
+)
 from win_gui_agent.win32_backend import capture_window_image, enum_all_windows, norm_label, select_window
 
 if TYPE_CHECKING:
@@ -18,7 +26,10 @@ def evaluate_assertion(controller: "GuiSessionController", spec: dict[str, Any])
     """Evaluate a declarative GUI or visual assertion against the live session."""
     kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
     if not kind:
-        raise ValueError("Assertion requires 'kind' (e.g. window_exists, control_text, text_visible, visual_match, template_match, no_crash).")
+        raise ValueError(
+            "Assertion requires 'kind' (window_exists, window_gone, control_exists, control_text, "
+            "control_enabled, text_visible, visual_match, template_match, layout_clean, no_crash)."
+        )
 
     pids = controller._active_pids()
     wins = enum_all_windows(pids=pids) if pids else []
@@ -49,7 +60,6 @@ def evaluate_assertion(controller: "GuiSessionController", spec: dict[str, Any])
             msg = "Janela ausente conforme esperado." if passed else f"Janela ainda aberta: {[w['title'] for w in matched]}."
         return {"passed": passed, "kind": kind, "message": msg, "details": {"matched_count": len(matched), "windows": matched}}
 
-    # Assertions below operate on a target window
     w = select_window(
         pids,
         hwnd=spec.get("hwnd"),
@@ -91,10 +101,11 @@ def evaluate_assertion(controller: "GuiSessionController", spec: dict[str, Any])
         expected_txt = str(spec.get("expected", ""))
         exact = bool(spec.get("exact", False))
         actual_txt = str(el.get("text") or el.get("name") or "")
-        if exact:
-            passed = norm_label(actual_txt) == norm_label(expected_txt)
-        else:
-            passed = norm_label(expected_txt) in norm_label(actual_txt)
+        passed = (
+            norm_label(actual_txt) == norm_label(expected_txt)
+            if exact
+            else norm_label(expected_txt) in norm_label(actual_txt)
+        )
         return {
             "passed": passed,
             "kind": kind,
@@ -164,25 +175,35 @@ def evaluate_assertion(controller: "GuiSessionController", spec: dict[str, Any])
                 }
             raise FileNotFoundError(f"Imagem baseline nao encontrada: {baseline_path}")
 
+        ignore_rects = list(spec.get("ignore_rects") or [])
+        auto_masked: list[list[int]] = []
+        if spec.get("auto_mask_dynamic"):
+            time.sleep(0.35)
+            _, _, cur_img2 = capture_window_image(w["hwnd"], crop_dwm=bool(spec.get("crop_dwm", True)))
+            auto_masked = detect_dynamic_rects([cur_img, cur_img2], channel_tolerance=int(spec.get("channel_tolerance", 8)))
+            ignore_rects.extend(auto_masked)
+
         diff_out = controller._next_shot_path(w["cls"], "diff")
         cmp = compare_images(
             baseline=baseline_path,
             current=cur_img,
             max_diff_ratio=float(spec.get("max_diff_ratio", 0.01)),
             channel_tolerance=int(spec.get("channel_tolerance", 8)),
-            ignore_rects=spec.get("ignore_rects"),
+            ignore_rects=ignore_rects or None,
             diff_out_path=diff_out,
+            max_shift_px=int(spec.get("max_shift_px", 0)),
+            min_ssim=float(spec["min_ssim"]) if spec.get("min_ssim") is not None else None,
         )
         msg = (
-            f"Visual match OK (diff={cmp['diff_ratio'] * 100:.2f}% <= {cmp['max_diff_ratio'] * 100:.2f}%)."
+            f"Visual match OK (diff={cmp['diff_ratio'] * 100:.2f}%, SSIM={cmp['ssim']:.3f})."
             if cmp["passed"]
-            else f"Regressao visual detectada (diff={cmp['diff_ratio'] * 100:.2f}% > {cmp['max_diff_ratio'] * 100:.2f}%)."
+            else f"Regressao visual detectada (diff={cmp['diff_ratio'] * 100:.2f}%, SSIM={cmp['ssim']:.3f})."
         )
         return {
             "passed": cmp["passed"],
             "kind": kind,
             "message": msg,
-            "details": {**cmp, "screenshot": str(cur_shot), "baseline": str(baseline_path)},
+            "details": {**cmp, "auto_masked_rects": auto_masked, "screenshot": str(cur_shot), "baseline": str(baseline_path)},
         }
 
     if kind == "template_match":
@@ -190,7 +211,13 @@ def evaluate_assertion(controller: "GuiSessionController", spec: dict[str, Any])
         if not tpl:
             raise ValueError("Assertion 'template_match' requires 'template' image path.")
         _, _, cur_img = capture_window_image(w["hwnd"], crop_dwm=bool(spec.get("crop_dwm", True)))
-        res = find_template_in_image(cur_img, str(tpl), threshold=float(spec.get("threshold", 0.85)))
+        res = find_template_in_image(
+            cur_img,
+            str(tpl),
+            threshold=float(spec.get("threshold", 0.85)),
+            multi_scale=bool(spec.get("multi_scale", False)),
+            scales=spec.get("scales"),
+        )
         passed = bool(res["found"])
         msg = (
             f"Template encontrado (score={res['best_score']:.3f})."
@@ -198,5 +225,28 @@ def evaluate_assertion(controller: "GuiSessionController", spec: dict[str, Any])
             else f"Template nao encontrado (melhor score={res['best_score']:.3f} < {res['threshold']})."
         )
         return {"passed": passed, "kind": kind, "message": msg, "details": res}
+
+    if kind == "layout_clean":
+        _, _, img = capture_window_image(w["hwnd"], crop_dwm=True)
+        elements, _, _ = collect_elements(w["hwnd"], max_depth=5, max_nodes=140, include_text_labels=True)
+        ocr_res = run_windows_ocr(img) if spec.get("use_ocr", False) else None
+        lint_out = controller._next_shot_path(w["cls"], "lint")
+        lres = lint_window_layout(
+            w,
+            elements,
+            img,
+            ocr_result=ocr_res,
+            out_path=lint_out,
+            check_contrast=bool(spec.get("check_contrast", True)),
+            check_alignment=bool(spec.get("check_alignment", True)),
+        )
+        strict = bool(spec.get("strict", False))
+        passed = (lres["error_count"] == 0) and (not strict or lres["warning_count"] == 0)
+        msg = (
+            f"Layout limpo ({lres['elements_checked']} controles verificados)."
+            if passed
+            else f"Problemas de layout: {lres['error_count']} erros, {lres['warning_count']} avisos."
+        )
+        return {"passed": passed, "kind": kind, "message": msg, "details": {**lres, "diff_png": lres.get("lint_png")}}
 
     raise ValueError(f"Tipo de assercao desconhecido: {kind!r}")

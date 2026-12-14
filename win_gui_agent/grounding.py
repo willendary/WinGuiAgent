@@ -8,7 +8,10 @@ from typing import Any
 import uiautomation as auto
 
 from win_gui_agent.win32_backend import (
+    bm_click_timeout,
+    capture_window_image,
     click_at_screen,
+    enum_all_windows,
     get_class_name,
     get_rect,
     get_visual_rect,
@@ -406,6 +409,193 @@ def click_grounded_element(
     res["resolved_by"] = how
     res["ref"] = el.get("ref")
     res["name"] = el.get("name")
+    return res
+
+
+def enrich_elements_with_ocr(
+    elements: list[dict[str, Any]],
+    ocr_result: dict[str, Any],
+    win_visual_rect: tuple[int, int, int, int] | list[int],
+    add_unmatched_ocr: bool = False,
+) -> list[dict[str, Any]]:
+    """Fuse OCR text into unlabeled owner-drawn Win32/UIA controls and optionally add standalone OCR targets."""
+    vl, vt = int(win_visual_rect[0]), int(win_visual_rect[1])
+    ocr_lines = ocr_result.get("lines") or []
+    all_words: list[dict[str, Any]] = []
+    for ln in ocr_lines:
+        for wd in ln.get("words") or []:
+            all_words.append(wd)
+
+    # 1. Label unlabeled elements whose bounding box contains OCR words
+    for el in elements:
+        if (el.get("name") or "").strip() or (el.get("text") or "").strip() or el.get("is_password"):
+            continue
+        r = el.get("rel_rect")
+        if not r or len(r) != 4:
+            continue
+        matched_words = [
+            wd
+            for wd in all_words
+            if (r[0] - 4) <= wd["center"][0] <= (r[2] + 4) and (r[1] - 4) <= wd["center"][1] <= (r[3] + 4)
+        ]
+        if matched_words:
+            matched_words.sort(key=lambda w: (w["rect"][1] // 10, w["rect"][0]))
+            joined = " ".join(str(w["text"]) for w in matched_words).strip()
+            if joined:
+                el["name"] = joined
+                el["ocr_text"] = joined
+                el["name_source"] = "ocr"
+
+    # 2. Optionally add standalone OCR lines not overlapping any existing control (great for pure Canvas/Direct2D apps)
+    if add_unmatched_ocr:
+        for ln in ocr_lines:
+            lr = ln.get("rect")
+            ltxt = str(ln.get("text", "")).strip()
+            if not lr or len(lr) != 4 or not ltxt:
+                continue
+            cx, cy = (lr[0] + lr[2]) // 2, (lr[1] + lr[3]) // 2
+            covered = any(
+                e.get("rel_rect")
+                and e["rel_rect"][0] <= cx <= e["rel_rect"][2]
+                and e["rel_rect"][1] <= cy <= e["rel_rect"][3]
+                for e in elements
+            )
+            if not covered:
+                scr = [vl + lr[0], vt + lr[1], vl + lr[2], vt + lr[3]]
+                elements.append(
+                    {
+                        "source": "ocr",
+                        "hwnd": 0,
+                        "child_idx": None,
+                        "control_type": "OcrTextControl",
+                        "cls": "OCR",
+                        "name": ltxt,
+                        "text": ltxt,
+                        "name_source": "ocr",
+                        "automation_id": "",
+                        "enabled": True,
+                        "is_password": False,
+                        "rect": scr,
+                        "rel_rect": list(lr),
+                        "center_screen": [(scr[0] + scr[2]) // 2, (scr[1] + scr[3]) // 2],
+                        "center_rel": [cx, cy],
+                    }
+                )
+        elements.sort(key=lambda e: (e["rel_rect"][1] // 12, e["rel_rect"][0]))
+        for idx, el in enumerate(elements, 1):
+            el["ref"] = idx
+
+    return elements
+
+
+def click_grounded_self_healing(
+    parent_hwnd: int,
+    el: dict[str, Any],
+    how: str,
+    pids: set[int] | None = None,
+    double: bool = False,
+    right: bool = False,
+    middle: bool = False,
+    input_mode: str = "auto",
+    self_heal: bool = True,
+) -> dict[str, Any]:
+    """Execute click with before/after visual verification and automatic fallback strategies when no effect is observed."""
+    from win_gui_agent.vision import compute_frame_diff_ratio
+
+    before_img = None
+    before_hwnds: set[int] = set()
+    try:
+        _, _, before_img = capture_window_image(parent_hwnd, crop_dwm=True)
+        if pids:
+            before_hwnds = {w["hwnd"] for w in enum_all_windows(pids=pids)}
+    except Exception:  # noqa: BLE001
+        pass
+
+    attempts: list[str] = []
+    res = click_grounded_element(
+        parent_hwnd, el, how, double=double, right=right, middle=middle, input_mode=input_mode
+    )
+    attempts.append(str(res.get("method", "primary")))
+
+    def _check_effect() -> tuple[bool, float, bool]:
+        if before_img is None:
+            return True, 0.0, False
+        time.sleep(0.18)
+        win_changed = False
+        if pids:
+            try:
+                after_hwnds = {w["hwnd"] for w in enum_all_windows(pids=pids)}
+                win_changed = after_hwnds != before_hwnds
+            except Exception:  # noqa: BLE001
+                pass
+        if win_changed:
+            return True, 1.0, True
+        try:
+            _, _, after_img = capture_window_image(parent_hwnd, crop_dwm=True)
+            ratio = compute_frame_diff_ratio(before_img, after_img, channel_tolerance=10)
+            return ratio > 0.0004, round(ratio, 5), False
+        except Exception:  # noqa: BLE001
+            return True, 0.0, False
+
+    changed, diff_ratio, win_changed = _check_effect()
+    healed = False
+
+    if (
+        not changed
+        and self_heal
+        and not right
+        and not double
+        and not middle
+        and input_mode in ("auto", "background", "uia")
+    ):
+        primary_was_uia = str(res.get("method", "")).startswith("uia_")
+        # Fallback 1: switch between UIA pattern and Win32 PostMessage
+        if not primary_was_uia:
+            node = _find_live_uia_node(parent_hwnd, el)
+            if node is not None:
+                for pat_name in ("GetInvokePattern", "GetTogglePattern", "GetSelectionItemPattern"):
+                    try:
+                        pat = getattr(node, pat_name)()
+                        if pat is not None:
+                            if pat_name == "GetInvokePattern":
+                                pat.Invoke()
+                            elif pat_name == "GetTogglePattern":
+                                pat.Toggle()
+                            else:
+                                pat.Select()
+                            attempts.append(f"heal:{pat_name}")
+                            changed, diff_ratio, win_changed = _check_effect()
+                            if changed:
+                                healed = True
+                                res["method"] = f"self_healed_{pat_name}({how})"
+                                break
+                    except Exception:  # noqa: BLE001
+                        pass
+        else:
+            sx, sy = el["center_screen"]
+            res2 = click_at_screen(parent_hwnd, sx, sy, input_mode="background")
+            attempts.append(f"heal:{res2['method']}")
+            changed, diff_ratio, win_changed = _check_effect()
+            if changed:
+                healed = True
+                res = {**res2, "method": f"self_healed_win32_post({how})", "ref": el.get("ref"), "name": el.get("name")}
+
+        # Fallback 2: safe non-blocking BM_CLICK on Win32 Button controls
+        if not changed and el.get("hwnd") and (
+            "button" in (el.get("cls") or "").lower() or "button" in (el.get("control_type") or "").lower()
+        ):
+            if bm_click_timeout(int(el["hwnd"]), timeout_ms=500):
+                attempts.append("heal:bm_click_timeout")
+                changed, diff_ratio, win_changed = _check_effect()
+                if changed:
+                    healed = True
+                    res["method"] = f"self_healed_bm_click({how})"
+
+    res["visual_changed"] = bool(changed)
+    res["visual_diff_ratio"] = diff_ratio
+    res["windows_changed"] = bool(win_changed)
+    res["healed"] = healed
+    res["attempts"] = attempts
     return res
 
 

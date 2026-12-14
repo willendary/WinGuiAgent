@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Live end-to-end visual tests against a deterministic native Win32 GUI fixture app."""
+"""Live end-to-end visual tests against a deterministic native Win32 GUI fixture app (v0.3.0 full pipeline)."""
 from __future__ import annotations
 
 import pathlib
@@ -13,7 +13,7 @@ from win_gui_agent.daemon import GuiSessionController
 from win_gui_agent.runner import run_scenario
 from win_gui_agent.win32_backend import is_pid_alive, terminate_process_tree
 
-# Self-contained native Win32 GUI app (EDIT + BUTTON + STATIC + HMENU) — zero external deps
+# Self-contained native Win32 GUI app: EDIT + BUTTON + CHECKBOX + COMBOBOX + STATIC + HMENU
 _NATIVE_WIN32_FIXTURE = r"""
 import ctypes
 import ctypes.wintypes as wt
@@ -30,6 +30,13 @@ WS_BORDER = 0x00800000
 WS_TABSTOP = 0x00010000
 ES_AUTOHSCROLL = 0x0080
 BS_PUSHBUTTON = 0x00000000
+BS_AUTOCHECKBOX = 0x00000003
+CBS_DROPDOWNLIST = 0x0003
+CB_ADDSTRING = 0x0143
+CB_SETCURSEL = 0x014E
+CB_GETCURSEL = 0x0147
+CB_GETLBTEXT = 0x0148
+BM_GETCHECK = 0x00F0
 WM_COMMAND = 0x0111
 WM_DESTROY = 0x0002
 WM_SETFONT = 0x0030
@@ -39,6 +46,8 @@ MF_POPUP = 0x0010
 ID_EDIT = 101
 ID_BTN_CONFIRM = 102
 ID_STATIC_STATUS = 103
+ID_CHK_TERMS = 104
+ID_COMBO_STATUS = 105
 ID_MENU_CLEAR = 201
 
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
@@ -92,7 +101,12 @@ def wndproc(hwnd, msg, wparam, lparam):
         if cmd_id == ID_BTN_CONFIRM:
             buf = ctypes.create_unicode_buffer(256)
             u32.GetWindowTextW(handles["edit"], buf, 256)
-            u32.SetWindowTextW(handles["status"], f"Confirmado: {buf.value}")
+            chk = "SIM" if u32.SendMessageW(handles["chk"], BM_GETCHECK, 0, 0) == 1 else "NAO"
+            sel = u32.SendMessageW(handles["combo"], CB_GETCURSEL, 0, 0)
+            cbuf = ctypes.create_unicode_buffer(128)
+            if sel >= 0:
+                u32.SendMessageW(handles["combo"], CB_GETLBTEXT, sel, ctypes.addressof(cbuf))
+            u32.SetWindowTextW(handles["status"], f"Confirmado: {buf.value} | {cbuf.value} | {chk}")
             return 0
         if cmd_id == ID_MENU_CLEAR:
             u32.SetWindowTextW(handles["edit"], "")
@@ -108,7 +122,7 @@ cls_name = "WinGuiAgentFixtureWnd"
 wc = WNDCLASSW()
 wc.lpfnWndProc = cb
 wc.hInstance = hinst
-wc.hbrBackground = wt.HBRUSH(6)  # COLOR_WINDOW + 1
+wc.hbrBackground = wt.HBRUSH(6)
 wc.lpszClassName = cls_name
 u32.RegisterClassW(ctypes.byref(wc))
 
@@ -119,17 +133,24 @@ u32.AppendMenuW(menubar, MF_POPUP, file_menu, "&Arquivo")
 
 hwnd = u32.CreateWindowExW(
     0, cls_name, title, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-    120, 120, 480, 320, None, menubar, hinst, None,
+    120, 120, 540, 390, None, menubar, hinst, None,
 )
-font = g32.CreateFontW(-20, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+font = g32.CreateFontW(-19, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
 
-lbl_title = u32.CreateWindowExW(0, "STATIC", "Painel Visual Nativo", WS_CHILD | WS_VISIBLE, 30, 20, 380, 32, hwnd, None, hinst, None)
-handles["edit"] = u32.CreateWindowExW(0, "EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 30, 68, 380, 34, hwnd, wt.HMENU(ID_EDIT), hinst, None)
-handles["btn"] = u32.CreateWindowExW(0, "BUTTON", "Confirmar", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 30, 118, 160, 40, hwnd, wt.HMENU(ID_BTN_CONFIRM), hinst, None)
-handles["status"] = u32.CreateWindowExW(0, "STATIC", "Aguardando entrada...", WS_CHILD | WS_VISIBLE, 30, 178, 400, 36, hwnd, wt.HMENU(ID_STATIC_STATUS), hinst, None)
+lbl_title = u32.CreateWindowExW(0, "STATIC", "Painel Visual Nativo", WS_CHILD | WS_VISIBLE, 30, 16, 440, 28, hwnd, None, hinst, None)
+handles["edit"] = u32.CreateWindowExW(0, "EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 30, 56, 440, 32, hwnd, wt.HMENU(ID_EDIT), hinst, None)
+handles["combo"] = u32.CreateWindowExW(0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST, 30, 102, 220, 120, hwnd, wt.HMENU(ID_COMBO_STATUS), hinst, None)
+handles["chk"] = u32.CreateWindowExW(0, "BUTTON", "Aceitar termos", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 270, 104, 200, 28, hwnd, wt.HMENU(ID_CHK_TERMS), hinst, None)
+handles["btn"] = u32.CreateWindowExW(0, "BUTTON", "Confirmar", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 30, 152, 160, 38, hwnd, wt.HMENU(ID_BTN_CONFIRM), hinst, None)
+handles["status"] = u32.CreateWindowExW(0, "STATIC", "Aguardando entrada...", WS_CHILD | WS_VISIBLE, 30, 208, 460, 34, hwnd, wt.HMENU(ID_STATIC_STATUS), hinst, None)
 
-for h in (lbl_title, handles["edit"], handles["btn"], handles["status"]):
+for h in (lbl_title, handles["edit"], handles["combo"], handles["chk"], handles["btn"], handles["status"]):
     u32.SendMessageW(h, WM_SETFONT, font, 1)
+
+for opt in ("Pendente", "Ativo", "Cancelado"):
+    b = ctypes.create_unicode_buffer(opt)
+    u32.SendMessageW(handles["combo"], CB_ADDSTRING, 0, ctypes.addressof(b))
+u32.SendMessageW(handles["combo"], CB_SETCURSEL, 0, 0)
 
 msg = wt.MSG()
 while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -140,16 +161,17 @@ while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
 
 class LiveEndToEndVisualTests(unittest.TestCase):
     def test_generic_gui_scenario_end_to_end(self) -> None:
-        """Exercises start -> wait stable -> SoM inspect -> type -> OCR click -> assert -> menu invoke -> visual diff -> resize -> no_crash -> replay."""
+        """Exercises start -> wait stable -> SoM+OCR inspect -> layout lint -> type -> select -> checkbox -> self-healing OCR click -> crop zoom -> perceptual SSIM diff -> menu -> resize -> export -> no_crash -> replay."""
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             app_script = root / "native_gui.py"
             app_script.write_text(_NATIVE_WIN32_FIXTURE, encoding="utf-8")
             out_dir = root / "run_out"
             baseline_png = root / "baseline.png"
+            exported_json = root / "exported_scenario.json"
 
             scenario = {
-                "name": "win32_e2e_visual",
+                "name": "win32_e2e_v03_full",
                 "steps": [
                     {
                         "label": "Iniciar app GUI generico sem banco",
@@ -173,19 +195,41 @@ class LiveEndToEndVisualTests(unittest.TestCase):
                         "timeout_s": 8,
                     },
                     {
-                        "label": "Inspecionar com Set-of-Mark e grade",
+                        "label": "Inspecionar com Set-of-Mark, grade e OCR enrich",
                         "action": "inspect",
                         "cls": "WinGuiAgentFixtureWnd",
                         "annotate": True,
                         "grid": True,
+                        "ocr_enrich": True,
+                        "delta": True,
+                    },
+                    {
+                        "label": "Auditar layout visual automaticamente (sem baseline)",
+                        "action": "assert",
+                        "kind": "layout_clean",
+                        "cls": "WinGuiAgentFixtureWnd",
                     },
                     {
                         "label": "Digitar texto no campo Edit via control_type",
                         "action": "type",
                         "cls": "WinGuiAgentFixtureWnd",
                         "control_type": "Edit",
-                        "text": "Teste Visual 2026",
+                        "text": "Teste 2026",
                         "mode": "char",
+                    },
+                    {
+                        "label": "Selecionar opcao Ativo na ComboBox",
+                        "action": "select",
+                        "cls": "WinGuiAgentFixtureWnd",
+                        "control_type": "ComboBox",
+                        "option": "Ativo",
+                    },
+                    {
+                        "label": "Marcar checkbox Aceitar termos (idempotente)",
+                        "action": "checkbox",
+                        "cls": "WinGuiAgentFixtureWnd",
+                        "name": "Aceitar termos",
+                        "checked": True,
                     },
                     {
                         "label": "Clicar no botao Confirmar via OCR visual nativo",
@@ -194,19 +238,19 @@ class LiveEndToEndVisualTests(unittest.TestCase):
                         "ocr_text": "Confirmar",
                     },
                     {
-                        "label": "Validar texto atualizado na tela (Win32/UIA)",
+                        "label": "Validar resposta completa (Edit + ComboBox + CheckBox)",
                         "action": "assert",
                         "kind": "text_visible",
                         "cls": "WinGuiAgentFixtureWnd",
-                        "text": "Confirmado: Teste Visual 2026",
+                        "text": "Confirmado: Teste 2026 | Ativo | SIM",
                     },
                     {
-                        "label": "Validar texto atualizado visualmente via Windows OCR",
-                        "action": "assert",
-                        "kind": "text_visible",
+                        "label": "Zoom/Crop na area de status com OCR",
+                        "action": "crop",
                         "cls": "WinGuiAgentFixtureWnd",
-                        "text": "Confirmado",
-                        "use_ocr": True,
+                        "rect": [20, 230, 500, 310],
+                        "zoom": 1.5,
+                        "run_ocr": True,
                     },
                     {
                         "label": "Criar baseline visual",
@@ -217,12 +261,15 @@ class LiveEndToEndVisualTests(unittest.TestCase):
                         "update_baseline": True,
                     },
                     {
-                        "label": "Comparar contra baseline visual (0% regressao)",
+                        "label": "Comparar baseline com SSIM, anti-shift e auto-mask",
                         "action": "assert",
                         "kind": "visual_match",
                         "cls": "WinGuiAgentFixtureWnd",
                         "baseline": str(baseline_png),
                         "max_diff_ratio": 0.02,
+                        "max_shift_px": 1,
+                        "min_ssim": 0.96,
+                        "auto_mask_dynamic": True,
                     },
                     {
                         "label": "Acionar menu Arquivo > Limpar",
@@ -243,8 +290,14 @@ class LiveEndToEndVisualTests(unittest.TestCase):
                         "action": "window",
                         "cls": "WinGuiAgentFixtureWnd",
                         "window_action": "resize",
-                        "w": 560,
-                        "h": 380,
+                        "w": 600,
+                        "h": 420,
+                    },
+                    {
+                        "label": "Exportar passos gravados para JSON",
+                        "action": "export_scenario",
+                        "name": "exported_e2e",
+                        "out_path": str(exported_json),
                     },
                     {
                         "label": "Garantir ausencia de crash",
@@ -260,6 +313,7 @@ class LiveEndToEndVisualTests(unittest.TestCase):
             self.assertTrue(pathlib.Path(report["report_json"]).is_file())
             self.assertTrue(pathlib.Path(report["replay_html"]).is_file())
             self.assertTrue(baseline_png.is_file())
+            self.assertTrue(exported_json.is_file())
 
     def test_attach_and_detach_preserves_external_process(self) -> None:
         """Attaching to a running app and stopping must detach WITHOUT killing the user's app."""

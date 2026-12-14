@@ -1,92 +1,75 @@
 # WinGuiAgent
 
-**Motor genérico de testes visuais e automação GUI para IA em qualquer executável Windows** (Win32, Delphi/VCL, WPF, WinForms, WinUI 3, Qt, Electron/Chromium, tkinter, jogos/canvas).
+**Motor genérico de testes visuais, auditoria de layout e automação GUI para IA em qualquer executável Windows** (Win32, Delphi/VCL, WPF, WinForms, WinUI 3, Qt, Electron/Chromium, Tkinter, jogos/canvas).
 
-Evolução desacoplada e genérica do antigo `SkyGuiAgent`: remove o acoplamento obrigatório a Firebird/Delphi, mantendo o isolamento de banco/Registro da Sky como um **plugin de sandbox opcional** (`--sandbox firebird_sky`).
+[![Version](https://img.shields.io/badge/version-0.3.0-blue)](#)
+[![Python](https://img.shields.io/badge/python-3.11%2B-green)](#)
+[![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
-## Principais Capacidades
+---
 
-- **100% Genérico para Qualquer `.exe`:**
-  - `start --exe <app.exe>` sem exigir banco de dados nem argumentos específicos.
-  - `attach --pid / --process / --title / --cls` para conectar a aplicativos já abertos (ao encerrar com `stop`, apenas desconecta sem matar o app do usuário).
-  - Rastreamento completo da **árvore de processos** (suporta apps multi-processo como Electron, WebView2 e launchers).
-- **Set-of-Mark (SoM) Visual Grounding para IA:**
-  - Unifica e deduplica controles Win32 + UI Automation (UIA) em referências numéricas `[1]`, `[2]`, `[3]`...
-  - Gera screenshots anotados (`*_som.png`) com caixas coloridas por categoria e grade opcional de coordenadas (`--grid`), permitindo que a IA clique e digite usando `--ref 5` sem chutar pixels.
-- **Motor Visual Completo (sem dependências pesadas):**
-  - **Visual Diff & Regressão (`diff`, `assert --kind visual_match`):** compara contra baseline PNG com tolerância perceptual, máscaras de regiões dinâmicas (`--ignore-rect x1,y1,x2,y2`), detecção de regiões alteradas e imagem 3-painéis (`Baseline | Atual | Heatmap`).
-  - **OCR Nativo do Windows (`ocr`, `click --ocr-text`, `assert --kind text_visible --use-ocr`):** usa WinRT OCR embutido no Windows 10/11 (`pt-BR`/`en-US`) com bounding boxes por palavra/frase — funciona até em controles custom-drawn/canvas/Direct2D.
-  - **Template Matching por FFT (`find-image`, `click --image`, `assert --kind template_match`):** correlação cruzada normalizada exata via `numpy` FFT para localizar ícones/imagens em milissegundos.
-  - **Espera Inteligente (`wait --stable`, `wait --change`, `wait --gone`, `wait --control-name`):** elimina `sleep` arbitrário aguardando estabilidade ou mudança visual real.
-- **Captura e Input Robustos:**
-  - **DPI Per-Monitor V2** ativado automaticamente (coordenadas físicas exatas em escalas 125%/150%+).
-  - Recorte automático da sombra invisível do Windows DWM (`DWMWA_EXTENDED_FRAME_BOUNDS`).
-  - Cascata multi-estratégia de captura (`PW_RENDERFULLCONTENT` -> `PrintWindow(0)` -> `WM_PRINT` -> fallback opcional `BitBlt`).
-  - Leitura segura cross-process via `WM_GETTEXT` com proteção automática de campos de senha (`ES_PASSWORD` / `EM_GETPASSWORDCHAR` mascarados como `***`).
-  - Modos de entrada `auto`, `background` (`PostMessageW` sem roubar mouse/foco), `uia` (UIA Patterns) e `foreground` (`SendInput` opt-in).
-  - Suporte completo a **chords de teclado** (`CTRL+S`, `CTRL+SHIFT+S`, `ALT+F4`, `SHIFT+TAB`), **hover**, **drag-and-drop**, **scroll** (vertical/horizontal) e **gerenciamento de janela** (resize/move/maximize/minimize/restore/close).
-- **Detector Genérico de Crashes (`crash`):** monitora saída inesperada, Windows Error Reporting (`WerFault.exe`), diálogos modais de erro/exceção e Delphi `madExcept`.
-- **Sandboxes Plugáveis:**
-  - `none` (padrão): executa diretamente.
-  - `tempdir`: cria pasta temporária descartável, copia arquivos seed e isola `APPDATA`/`LOCALAPPDATA` se solicitado.
-  - `firebird_sky`: preserva integralmente o isolamento de cópia descartável `.fdb` + chave HKCU temporária + `isql` + `gfix`.
-- **Cenários Declarativos (`run`) + Servidor MCP Nativo (`mcp`) + Monitor Ao Vivo & Replay HTML:**
-  - Execute suítes JSON repetíveis com `win-gui-agent run cenario.json` gerando `report.json` + `replay.html` interativo (com alternância Original / SoM / Diff e filtros de asserção).
-  - Conecte diretamente a qualquer cliente IA via MCP stdio (`win-gui-agent mcp` ou `win-gui-agent-mcp`) devolvendo screenshots SoM diretamente no contexto multimodal.
+## Documentação Completa
 
-## Instalação
+- **[Guia Completo de Uso (`docs/USAGE.md`)](docs/USAGE.md)** — todos os comandos CLI, cenários JSON, gravador de sessões, integração MCP (Antigravity/OpenCode/Cursor), sandboxes, matriz por tecnologia e troubleshooting.
+- **[Arquitetura Técnica (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — internals do backend Win32/UIA, Desktop Isolado (`CreateDesktopW`), captura WGC/GPU, OCR persistente, SSIM/anti-shift, FFT multi-escala/alpha, Visual Linter e guia de extensibilidade.
+- **[Referência de API HTTP & MCP (`docs/API_REFERENCE.md`)](docs/API_REFERENCE.md)** — contrato completo dos endpoints REST do daemon e das 29 ferramentas MCP JSON-RPC 2.0.
+
+---
+
+## Principais Capacidades (v0.3.0)
+
+- **Universal para Qualquer `.exe`:** `start`, `attach` (desconecta sem fechar o app do usuário), árvore completa de processos e **Desktop Windows Isolado** (`--isolated-desktop` via `CreateDesktopW`).
+- **Set-of-Mark (SoM) + Fusão OCR + Modo Delta Econômico:** unifica controles Win32 + UIA com rótulos de OCR nativo para botões owner-drawn, gera `*_som.png` + `--grid`, e envia delta + imagens redimensionadas no MCP para economizar tokens.
+- **Cliques Auto-Adaptativos (*Self-Healing*):** verifica visualmente antes/depois cada ação; se nada mudar, aciona fallbacks automáticos (UIA Pattern ↔ Win32 `PostMessageW` ↔ `BM_CLICK`) e reporta `visual_changed` + `healed`.
+- **OCR Nativo Persistente (10× mais rápido):** worker WinRT em pipe (`pt-BR`/`en-US`) com cache SHA-1 (~50ms quente), sem instalar Tesseract.
+- **Captura Multi-Estratégia + GPU/WGC:** `PW_RENDERFULLCONTENT` → `PrintWindow(0)` → `WM_PRINT` → `mss`/WGC GPU → `BitBlt`, com DPI Per-Monitor V2 e recorte automático de sombra DWM.
+- **Regressão Visual Perceptual:** `SSIM`, tolerância a micro-shift (`--max-shift`), máscara automática de áreas dinâmicas (`--auto-mask-dynamic`, ex.: relógio/cursor piscando), `--ignore-rect` e imagem 3-painéis (`Baseline | Atual | Heatmap`).
+- **Template Matching Multi-Escala com Alpha Mask:** NCC exata via FFT 2D (`--multi-scale` 0.75×–1.5×) invariante a DPI e com suporte a transparência RGBA.
+- **Visual Layout Linter (`lint` / `layout_clean`):** QA visual automático sem baseline — detecta **sobreposição de controles**, **elementos cortados fora da janela**, **truncamento de texto**, **baixo contraste WCAG**, **alvos pequenos** e **desalinhamento**.
+- **Lupa / Zoom (`crop` / `gui_crop`):** recorta e amplia sub-regiões ou controles específicos com OCR opcional.
+- **Controles Semânticos & Diálogos Padrão:** `select` (ComboBox/ListBox), `checkbox` (idempotente), `table` (UIA + fallback de agrupamento OCR para grids owner-drawn), `file-dialog` (`#32770` Abrir/Salvar) e `clipboard`.
+- **Gravador & Exportador de Cenários (`record` / `export-scenario` / `run`):** grava sessões reais ou interativas em cenários JSON repetíveis com `report.json` e `replay.html`.
+- **Sandboxes Plugáveis:** `none` (padrão), `tempdir` (arquivos seed + `APPDATA` isolado) e `firebird_sky` (cópia descartável `.fdb` + HKCU temporário + `isql` + `gfix`).
+- **29 Ferramentas MCP Nativas (`win-gui-agent-mcp`):** pronto para Antigravity, OpenCode, Claude Code e Cursor.
+
+---
+
+## Instalação Rápida
 
 ```powershell
-cd D:\Dados\Projetos\WinGuiAgent
+git clone https://github.com/willendary/WinGuiAgent.git
+cd WinGuiAgent
 python -m pip install -e . --no-build-isolation --no-deps
+win-gui-agent --version
 ```
 
-## Uso Rápido (CLI)
+---
 
-### 1. Modo Interativo (Daemon + Monitor Ao Vivo)
+## Início Rápido
+
+### 1. Modo Interativo (CLI + Monitor Ao Vivo em `http://127.0.0.1:18765/`)
 ```powershell
-# Subir servidor HTTP + Monitor Ao Vivo (http://127.0.0.1:18765/)
-win-gui-agent serve --port 18765 --out-dir .\runs\sessao1
-
-# Abrir qualquer executável
-win-gui-agent start --exe notepad.exe
-
-# Ou anexar a um aplicativo já aberto
-win-gui-agent attach --title "Sem título"
-
-# Inspecionar com Set-of-Mark + grade de coordenadas
-win-gui-agent inspect --grid --compact
-
-# Interagir por ref SoM, nome, AutomationId, OCR ou imagem
-win-gui-agent click --ref 3
-win-gui-agent type --ref 4 --text "Olá mundo!"
-win-gui-agent key --key "CTRL+A"
-win-gui-agent click --ocr-text "Arquivo"
-win-gui-agent scroll --delta -5
-win-gui-agent window --action resize --w 1024 --h 768
-
-# Comparação visual e asserções
-win-gui-agent diff --baseline .\baselines\tela_principal.png --max-diff 0.01
-win-gui-agent assert --kind text_visible --text "Olá mundo!"
-win-gui-agent assert --kind no_crash
-
-# Encerrar, limpar sandbox e gerar replay.html
+win-gui-agent serve --port 18765 --out-dir .\runs\demo
+win-gui-agent start --exe notepad.exe --ocr-enrich
+win-gui-agent inspect --compact --delta --grid
+win-gui-agent lint --ocr
+win-gui-agent crop --ref 2 --zoom 2.0 --ocr
+win-gui-agent diff --baseline .\baselines\home.png --max-shift 1 --min-ssim 0.98 --auto-mask-dynamic
+win-gui-agent export-scenario --name meu_fluxo --out .\meu_fluxo.json
 win-gui-agent stop --shutdown
 ```
 
-### 2. Cenários Declarativos (CI / Regressão Visual)
+### 2. Cenários Declarativos & Gravação
 ```powershell
-win-gui-agent run .\examples\notepad_smoke.json --out-dir .\runs\notepad_test
+# Executar cenário automatizado
+win-gui-agent run .\examples\notepad_smoke.json --out-dir .\runs\notepad_smoke
+
+# Gravar cliques reais e gerar JSON automaticamente
+win-gui-agent record --exe notepad.exe --out .\gravado.json
 ```
 
-### 3. Servidor MCP para Agentes de IA (Antigravity, OpenCode, Claude, Cursor)
-```powershell
-win-gui-agent-mcp
-# ou com diretório explícito de saída:
-win-gui-agent mcp --out-dir .\runs\mcp_session
-```
-
-Exemplo de configuração MCP (`mcp_config.json` / Antigravity):
+### 3. MCP (Antigravity & OpenCode)
+- **Antigravity (`~/.gemini/config/mcp_config.json`):**
 ```json
 {
   "mcpServers": {
@@ -97,8 +80,7 @@ Exemplo de configuração MCP (`mcp_config.json` / Antigravity):
   }
 }
 ```
-
-Exemplo de configuração MCP (`opencode.jsonc` / OpenCode):
+- **OpenCode (`~/.config/opencode/opencode.jsonc`):**
 ```jsonc
 {
   "mcp": {
@@ -111,12 +93,7 @@ Exemplo de configuração MCP (`opencode.jsonc` / OpenCode):
 }
 ```
 
-### 4. Uso com Plugin Firebird/Sky (Retrocompatível)
-```powershell
-win-gui-agent start --exe "C:\App\Sistema.exe" --fdb "C:\Dados\banco.fdb" --wait 4
-win-gui-agent query --sql "SELECT FIRST 5 * FROM RECIBOS;"
-win-gui-agent stop --shutdown
-```
+---
 
 ## Testes
 

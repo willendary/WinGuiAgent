@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency stdio MCP (Model Context Protocol) server exposing WinGuiAgent tools to AI agents."""
+"""Zero-dependency stdio MCP server exposing all 29 WinGuiAgent tools with token-lean delta mode and image scaling."""
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import pathlib
@@ -11,15 +12,18 @@ import tempfile
 import time
 from typing import Any
 
+from PIL import Image
+
 from win_gui_agent import __version__
 from win_gui_agent.daemon import GuiSessionController
+from win_gui_agent.vision import resize_for_ai_tokens
 
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "gui_start",
-        "description": "Launch any Windows executable for visual testing (supports optional tempdir or firebird_sky sandbox).",
+        "description": "Launch any Windows executable for visual testing (supports tempdir/firebird_sky sandboxes and isolated Win32 desktop).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -28,10 +32,14 @@ TOOLS: list[dict[str, Any]] = [
                 "cwd": {"type": "string"},
                 "sandbox": {"type": "string", "enum": ["none", "tempdir", "firebird_sky"]},
                 "source_fdb": {"type": "string", "description": "Optional Firebird .fdb path (auto-enables firebird_sky sandbox)."},
+                "isolated_desktop": {"type": "boolean", "default": False, "description": "Spawn inside a dedicated CreateDesktopW desktop."},
                 "input_mode": {"type": "string", "enum": ["auto", "background", "uia", "foreground"]},
+                "ocr_enrich": {"type": "boolean", "default": False},
+                "prefer_gpu": {"type": "boolean", "default": False},
                 "wait_s": {"type": "number", "default": 2.0},
                 "grid": {"type": "boolean", "default": False},
                 "include_image": {"type": "boolean", "default": True},
+                "max_image_width": {"type": "integer", "default": 1280},
             },
             "required": ["exe_path"],
         },
@@ -48,6 +56,7 @@ TOOLS: list[dict[str, Any]] = [
                 "window_title": {"type": "string"},
                 "input_mode": {"type": "string", "enum": ["auto", "background", "uia", "foreground"]},
                 "include_image": {"type": "boolean", "default": True},
+                "max_image_width": {"type": "integer", "default": 1280},
             },
         },
     },
@@ -64,7 +73,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "gui_inspect",
-        "description": "Capture screenshot + Set-of-Mark numbered overlay and list unified Win32/UIA elements with refs.",
+        "description": "Capture Set-of-Mark screenshot + compact element refs (supports OCR-fused labeling, pixel grid, GPU capture, and token-lean delta mode).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -73,14 +82,19 @@ TOOLS: list[dict[str, Any]] = [
                 "annotate": {"type": "boolean", "default": True},
                 "grid": {"type": "boolean", "default": False},
                 "grid_step": {"type": "integer", "default": 100},
-                "include_raw_trees": {"type": "boolean", "default": False},
+                "ocr_enrich": {"type": "boolean", "default": False, "description": "Label unlabeled owner-drawn controls via Windows OCR."},
+                "add_unmatched_ocr": {"type": "boolean", "default": False, "description": "Expose standalone OCR lines as clickable refs."},
+                "delta": {"type": "boolean", "default": True, "description": "Include added/removed/changed controls since previous inspect."},
+                "lean": {"type": "boolean", "default": True, "description": "Use compact one-line elements instead of full JSON dicts to save tokens."},
+                "prefer_gpu": {"type": "boolean", "default": False},
                 "include_image": {"type": "boolean", "default": True},
+                "max_image_width": {"type": "integer", "default": 1280},
             },
         },
     },
     {
         "name": "gui_screenshot",
-        "description": "Capture a clean PNG screenshot (with optional Set-of-Mark or pixel grid overlay) of a target window.",
+        "description": "Capture a clean PNG screenshot (with optional SoM, grid, or GPU backend) of a target window.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -89,14 +103,49 @@ TOOLS: list[dict[str, Any]] = [
                 "filename": {"type": "string"},
                 "annotate": {"type": "boolean", "default": False},
                 "grid": {"type": "boolean", "default": False},
-                "grid_step": {"type": "integer", "default": 100},
+                "prefer_gpu": {"type": "boolean", "default": False},
+                "include_image": {"type": "boolean", "default": True},
+                "max_image_width": {"type": "integer", "default": 1280},
+            },
+        },
+    },
+    {
+        "name": "gui_crop",
+        "description": "Magnifying-glass zoom/crop of a sub-region [x1,y1,x2,y2] or around an element ref (with optional OCR).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_cls": {"type": "string"},
+                "window_title": {"type": "string"},
+                "ref": {"type": "integer"},
+                "name": {"type": "string"},
+                "rect": {"type": "array", "items": {"type": "integer"}},
+                "pad": {"type": "integer", "default": 12},
+                "zoom": {"type": "number", "default": 2.0},
+                "run_ocr": {"type": "boolean", "default": False},
                 "include_image": {"type": "boolean", "default": True},
             },
         },
     },
     {
+        "name": "gui_lint",
+        "description": "Run automated Visual Layout Linter (detects overlaps, out-of-bounds clipping, text truncation, low contrast, misalignment).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_cls": {"type": "string"},
+                "window_title": {"type": "string"},
+                "use_ocr": {"type": "boolean", "default": False},
+                "check_contrast": {"type": "boolean", "default": True},
+                "check_alignment": {"type": "boolean", "default": True},
+                "include_image": {"type": "boolean", "default": True},
+                "max_image_width": {"type": "integer", "default": 1280},
+            },
+        },
+    },
+    {
         "name": "gui_click",
-        "description": "Click an element by Set-of-Mark ref, name, automation_id, ocr_text, template image, or relative (x, y).",
+        "description": "Self-healing click by SoM ref, name, automation_id, ocr_text, template image, or relative (x, y); reports visual_changed & healed.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -114,8 +163,10 @@ TOOLS: list[dict[str, Any]] = [
                 "right": {"type": "boolean", "default": False},
                 "middle": {"type": "boolean", "default": False},
                 "input_mode": {"type": "string", "enum": ["auto", "background", "uia", "foreground"]},
+                "self_heal": {"type": "boolean", "default": True},
                 "wait_after": {"type": "number", "default": 0.6},
                 "include_image": {"type": "boolean", "default": True},
+                "max_image_width": {"type": "integer", "default": 1280},
             },
         },
     },
@@ -156,6 +207,7 @@ TOOLS: list[dict[str, Any]] = [
                 "mode": {"type": "string", "enum": ["auto", "char", "settext", "uia", "sendinput"], "default": "auto"},
                 "press_enter": {"type": "boolean", "default": False},
                 "include_image": {"type": "boolean", "default": True},
+                "max_image_width": {"type": "integer", "default": 1280},
             },
             "required": ["text"],
         },
@@ -240,8 +292,79 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "gui_select_option",
+        "description": "Select an option in a ComboBox or ListBox by text.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_cls": {"type": "string"},
+                "window_title": {"type": "string"},
+                "ref": {"type": "integer"},
+                "name": {"type": "string"},
+                "automation_id": {"type": "string"},
+                "option": {"type": "string"},
+                "include_image": {"type": "boolean", "default": True},
+            },
+            "required": ["option"],
+        },
+    },
+    {
+        "name": "gui_set_checkbox",
+        "description": "Idempotently check or uncheck a CheckBox control.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_cls": {"type": "string"},
+                "window_title": {"type": "string"},
+                "ref": {"type": "integer"},
+                "name": {"type": "string"},
+                "automation_id": {"type": "string"},
+                "checked": {"type": "boolean", "default": True},
+                "include_image": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    {
+        "name": "gui_read_table",
+        "description": "Read structured headers and rows from a DataGrid/Table/ListView (falls back to OCR row clustering for owner-drawn grids).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_cls": {"type": "string"},
+                "window_title": {"type": "string"},
+                "ref": {"type": "integer"},
+                "name": {"type": "string"},
+                "use_ocr_fallback": {"type": "boolean", "default": True},
+                "max_rows": {"type": "integer", "default": 100},
+            },
+        },
+    },
+    {
+        "name": "gui_file_dialog",
+        "description": "Fill and confirm a standard Windows #32770 Open/Save file dialog.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "confirm_button": {"type": "string"},
+            },
+            "required": ["file_path"],
+        },
+    },
+    {
+        "name": "gui_clipboard",
+        "description": "Read (action='get') or write (action='set', text=...) Windows clipboard Unicode text.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["get", "set"], "default": "get"},
+                "text": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "gui_ocr",
-        "description": "Extract text and word bounding boxes from the current window using native Windows OCR.",
+        "description": "Extract text and word bounding boxes from the current window using fast persistent native Windows WinRT OCR.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -254,7 +377,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "gui_find_image",
-        "description": "Locate a template icon/image inside the target window via exact FFT template matching.",
+        "description": "Locate a template icon/image inside the target window via exact FFT matching (supports multi-scale & RGBA alpha masks).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -262,6 +385,7 @@ TOOLS: list[dict[str, Any]] = [
                 "window_title": {"type": "string"},
                 "template": {"type": "string"},
                 "threshold": {"type": "number", "default": 0.85},
+                "multi_scale": {"type": "boolean", "default": False},
                 "max_matches": {"type": "integer", "default": 5},
             },
             "required": ["template"],
@@ -269,7 +393,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "gui_diff",
-        "description": "Compare current window visually against a baseline PNG and generate a 3-panel diff image.",
+        "description": "Perceptual & pixel visual diff vs baseline PNG (SSIM, anti-shift, dynamic auto-mask, 3-panel diff image).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -278,6 +402,9 @@ TOOLS: list[dict[str, Any]] = [
                 "baseline": {"type": "string"},
                 "max_diff_ratio": {"type": "number", "default": 0.01},
                 "channel_tolerance": {"type": "integer", "default": 8},
+                "max_shift_px": {"type": "integer", "default": 0},
+                "min_ssim": {"type": "number"},
+                "auto_mask_dynamic": {"type": "boolean", "default": False},
                 "ignore_rects": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
                 "include_image": {"type": "boolean", "default": True},
             },
@@ -303,7 +430,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "gui_assert",
-        "description": "Run a visual or functional assertion (window_exists, window_gone, control_exists, control_text, control_enabled, text_visible, visual_match, template_match, no_crash).",
+        "description": "Run visual/layout/functional assertions (window_exists, window_gone, control_exists, control_text, control_enabled, text_visible, visual_match, template_match, layout_clean, no_crash).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -315,11 +442,16 @@ TOOLS: list[dict[str, Any]] = [
                 "expected": {"type": "string"},
                 "text": {"type": "string"},
                 "use_ocr": {"type": "boolean", "default": False},
+                "strict": {"type": "boolean", "default": False},
                 "baseline": {"type": "string"},
                 "update_baseline": {"type": "boolean", "default": False},
                 "max_diff_ratio": {"type": "number", "default": 0.01},
+                "max_shift_px": {"type": "integer", "default": 0},
+                "min_ssim": {"type": "number"},
+                "auto_mask_dynamic": {"type": "boolean", "default": False},
                 "template": {"type": "string"},
                 "threshold": {"type": "number", "default": 0.85},
+                "multi_scale": {"type": "boolean", "default": False},
             },
             "required": ["kind"],
         },
@@ -334,20 +466,27 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Execute a SQL query against an active DB-backed sandbox (e.g. firebird_sky disposable copy).",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "sql": {"type": "string"},
-            },
+            "properties": {"sql": {"type": "string"}},
             "required": ["sql"],
         },
     },
     {
-        "name": "gui_stop",
-        "description": "Stop (or detach from) the target application, clean sandbox resources, and generate replay.html.",
+        "name": "gui_export_scenario",
+        "description": "Export recorded steps from the current session into a runnable declarative JSON test scenario.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "kill_attached": {"type": "boolean", "default": False},
+                "name": {"type": "string"},
+                "out_path": {"type": "string"},
             },
+        },
+    },
+    {
+        "name": "gui_stop",
+        "description": "Stop (or detach from) the target application, clean sandbox/desktop resources, and generate replay.html.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"kill_attached": {"type": "boolean", "default": False}},
         },
     },
 ]
@@ -373,14 +512,13 @@ class McpServer:
         self.controller = GuiSessionController(out_dir=resolved)
 
     def _extract_preview_image(self, res: dict[str, Any]) -> pathlib.Path | None:
-        # Prefer diff_png -> annotated_screenshot -> raw screenshot
-        for key in ("diff_png", "annotated_screenshot", "screenshot"):
+        for key in ("lint_png", "diff_png", "annotated_screenshot", "screenshot"):
             val = res.get(key)
             if val and pathlib.Path(val).is_file():
                 return pathlib.Path(val)
         det = res.get("details")
         if isinstance(det, dict):
-            for key in ("diff_png", "screenshot"):
+            for key in ("lint_png", "diff_png", "screenshot"):
                 val = det.get(key)
                 if val and pathlib.Path(val).is_file():
                     return pathlib.Path(val)
@@ -393,14 +531,40 @@ class McpServer:
                     return pathlib.Path(val)
         return None
 
+    def _encode_image_for_mcp(self, img_path: pathlib.Path, max_w: int) -> tuple[str, float]:
+        if max_w <= 0:
+            return base64.b64encode(img_path.read_bytes()).decode("ascii"), 1.0
+        with Image.open(img_path) as im:
+            scaled, ratio = resize_for_ai_tokens(im.convert("RGB"), max_width=max_w)
+            if ratio == 1.0:
+                return base64.b64encode(img_path.read_bytes()).decode("ascii"), 1.0
+            buf = io.BytesIO()
+            scaled.save(buf, format="PNG", optimize=True)
+            return base64.b64encode(buf.getvalue()).decode("ascii"), ratio
+
+    def _strip_verbose_elements(self, res: dict[str, Any]) -> dict[str, Any]:
+        """In lean MCP mode, keep compact_elements & delta instead of full verbose element dicts."""
+        state = res.get("state") if isinstance(res.get("state"), dict) else res
+        wins = state.get("windows") if isinstance(state, dict) else None
+        if isinstance(wins, list):
+            for w in wins:
+                if "elements_compact" in w and "elements" in w:
+                    del w["elements"]
+        return res
+
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         include_img = bool(args.pop("include_image", True))
+        max_img_w = int(args.pop("max_image_width", 1280))
+        lean = bool(args.pop("lean", True))
+
         handlers = {
             "gui_start": self.controller.start,
             "gui_attach": self.controller.attach,
             "gui_windows": self.controller.list_windows,
             "gui_inspect": self.controller.inspect,
             "gui_screenshot": self.controller.screenshot,
+            "gui_crop": self.controller.crop,
+            "gui_lint": self.controller.lint,
             "gui_click": self.controller.click,
             "gui_hover": self.controller.hover,
             "gui_type": self.controller.type_text,
@@ -409,31 +573,48 @@ class McpServer:
             "gui_drag": self.controller.drag,
             "gui_window": self.controller.window,
             "gui_menu": self.controller.menu,
+            "gui_select_option": self.controller.select_option,
+            "gui_set_checkbox": self.controller.set_checkbox,
+            "gui_read_table": self.controller.read_table,
+            "gui_file_dialog": self.controller.file_dialog,
+            "gui_clipboard": self.controller.clipboard,
             "gui_ocr": self.controller.ocr,
             "gui_find_image": self.controller.find_image,
             "gui_diff": self.controller.diff,
             "gui_wait": self.controller.wait,
             "gui_assert": self.controller.assert_state,
             "gui_query": self.controller.query,
+            "gui_export_scenario": self.controller.export_scenario,
             "gui_stop": self.controller.stop,
         }
         if name == "gui_crash_check":
             res = self.controller.crash_check()
         elif name in handlers:
-            if name == "gui_inspect" and "include_raw_trees" not in args:
-                args["include_raw_trees"] = False
+            if name == "gui_inspect":
+                args.setdefault("include_raw_trees", False)
+                args.setdefault("delta", True)
+                if lean:
+                    args.setdefault("compact_only", True)
             res = handlers[name](args)
+            if lean and name in ("gui_start", "gui_attach", "gui_click", "gui_type", "gui_key", "gui_window", "gui_menu"):
+                res = self._strip_verbose_elements(res)
         else:
             raise ValueError(f"Unknown MCP tool: {name}")
+
+        img_block = None
+        if include_img:
+            img_path = self._extract_preview_image(res)
+            if img_path is not None:
+                b64, scale = self._encode_image_for_mcp(img_path, max_w=max_img_w)
+                if scale < 1.0:
+                    res["mcp_image_scale"] = scale
+                img_block = {"type": "image", "data": b64, "mimeType": "image/png"}
 
         content: list[dict[str, Any]] = [
             {"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}
         ]
-        if include_img:
-            img_path = self._extract_preview_image(res)
-            if img_path is not None:
-                b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
-                content.append({"type": "image", "data": b64, "mimeType": "image/png"})
+        if img_block is not None:
+            content.append(img_block)
         return {"content": content, "isError": False}
 
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:
@@ -441,7 +622,6 @@ class McpServer:
         req_id = req.get("id")
         params = req.get("params") or {}
 
-        # Notifications have no id -> no response
         if req_id is None and method.startswith("notifications/"):
             return None
 

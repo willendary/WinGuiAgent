@@ -22,19 +22,36 @@ import uiautomation as auto
 from win_gui_agent.assertions import evaluate_assertion
 from win_gui_agent.config import AppProfile
 from win_gui_agent.crash import detect_crashes_in_windows, inspect_crashes, inspect_madexcept
+from win_gui_agent.desktop import IsolatedDesktop, get_current_desktop_name
 from win_gui_agent.grounding import (
     click_grounded_element,
+    click_grounded_self_healing,
     collect_elements,
+    enrich_elements_with_ocr,
     resolve_element,
     type_into_grounded_element,
 )
+from win_gui_agent.linter import lint_window_layout
+from win_gui_agent.recorder import export_recorded_scenario
 from win_gui_agent.sandboxes import NoneSandbox, SandboxProvider, create_sandbox
+from win_gui_agent.semantic import (
+    clipboard_get,
+    clipboard_set,
+    handle_file_dialog,
+    read_table as semantic_read_table,
+    select_option as semantic_select_option,
+    set_checkbox as semantic_set_checkbox,
+)
 from win_gui_agent.viewer import LIVE_HTML, generate_replay_html
 from win_gui_agent.vision import (
     compare_images,
     compute_frame_diff_ratio,
+    compute_state_delta,
+    crop_window_region,
+    detect_dynamic_rects,
     find_template_in_image,
     find_text_in_ocr,
+    format_compact_elements,
     render_annotated_image,
     run_windows_ocr,
 )
@@ -101,13 +118,16 @@ class GuiSessionController:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.worker = _UiWorkerThread()
         self.sandbox: SandboxProvider | None = None
+        self.isolated_desktop: IsolatedDesktop | None = None
         self.proc: subprocess.Popen | None = None
         self.root_pid: int | None = None
         self.attached: bool = False
         self.profile: AppProfile = AppProfile()
         self._shot_seq = 0
         self.events: list[dict[str, Any]] = []
+        self.recorded_steps: list[dict[str, Any]] = []
         self._elements_cache: dict[int, list[dict[str, Any]]] = {}
+        self._prev_elements_cache: dict[int, list[dict[str, Any]]] = {}
         self.last_click: dict[str, Any] | None = None
         self.last_crash_detected = False
         self.last_mad_except = False
@@ -214,6 +234,8 @@ class GuiSessionController:
             "mode": "attached" if self.attached else ("launched" if active else "idle"),
             "input_mode": self.profile.input_mode,
             "sandbox": self.sandbox.kind if self.sandbox else "none",
+            "desktop": self.isolated_desktop.full_name if self.isolated_desktop else get_current_desktop_name(),
+            "recorded_steps": len(self.recorded_steps),
             "out_dir": str(self.out_dir),
             "server_profile": srv_prof,
             "tmp_dir": str(self.sandbox.tmp_dir) if (self.sandbox and self.sandbox.tmp_dir) else None,
@@ -296,10 +318,30 @@ class GuiSessionController:
             env.update(profile.env)
 
             cwd = profile.cwd or self.sandbox.launch_cwd() or default_cwd
-            self.proc = subprocess.Popen(cmd, cwd=cwd, env=env)
-            self.root_pid = int(self.proc.pid)
+            desktop_info: dict[str, Any] | None = None
+            if payload.get("isolated_desktop"):
+                desk = IsolatedDesktop()
+                desktop_info = desk.create()
+                desk.attach_current_thread()
+                self.isolated_desktop = desk
+                self.proc = None
+                self.root_pid = desk.launch_process(cmd, cwd=cwd, env=env)
+            else:
+                self.proc = subprocess.Popen(cmd, cwd=cwd, env=env)
+                self.root_pid = int(self.proc.pid)
             self.attached = False
             self._elements_cache.clear()
+            self._prev_elements_cache.clear()
+            self.recorded_steps.append(
+                {
+                    "action": "start",
+                    "exe_path": exe_str,
+                    "args": [*profile.args, *extra_args],
+                    "sandbox": profile.sandbox,
+                    "isolated_desktop": bool(payload.get("isolated_desktop", False)),
+                    "wait_s": float(payload.get("wait_s", 2.0)),
+                }
+            )
 
             wait_s = float(payload.get("wait_s", 2.0))
             if wait_s > 0:
@@ -309,6 +351,8 @@ class GuiSessionController:
                 capture=bool(payload.get("capture", True)),
                 annotate=bool(payload.get("annotate", True)),
                 grid=bool(payload.get("grid", False)),
+                ocr_enrich=bool(payload.get("ocr_enrich", False)),
+                prefer_gpu=bool(payload.get("prefer_gpu", False)),
                 max_depth=4,
                 max_nodes=100,
             )
@@ -318,6 +362,7 @@ class GuiSessionController:
                 "pid": self.root_pid,
                 "exe": exe_str,
                 "cmd": cmd,
+                "desktop": desktop_info or {"name": get_current_desktop_name()},
                 "sandbox": sb_info,
                 **snap,
             }
@@ -390,6 +435,11 @@ class GuiSessionController:
         max_nodes: int = 120,
         include_raw_trees: bool = True,
         allow_screen_fallback: bool = False,
+        prefer_gpu: bool = False,
+        ocr_enrich: bool = False,
+        add_unmatched_ocr: bool = False,
+        include_delta: bool = False,
+        compact_elements_only: bool = False,
     ) -> dict[str, Any]:
         pids = self._require_pids()
         wins = enum_all_windows(pids=pids)
@@ -403,33 +453,68 @@ class GuiSessionController:
             if window_title and window_title.lower() not in w["title"].lower():
                 continue
             entry = dict(w)
+            prev_els = self._elements_cache.get(w["hwnd"], [])
             elements, win32_children, uia_lines = collect_elements(
                 w["hwnd"], max_depth=max_depth, max_nodes=max_nodes
             )
-            self._elements_cache[w["hwnd"]] = elements
-            entry["elements"] = elements
-            entry["element_count"] = len(elements)
 
+            img = None
+            shot = None
             if capture:
                 shot = self._next_shot_path(w["cls"])
                 ok, strategy, ext, img = capture_window_png(
-                    w["hwnd"], shot, crop_dwm=True, allow_screen_fallback=allow_screen_fallback
+                    w["hwnd"],
+                    shot,
+                    crop_dwm=True,
+                    allow_screen_fallback=allow_screen_fallback,
+                    prefer_gpu=prefer_gpu,
                 )
                 entry["screenshot"] = str(shot)
                 entry["capture_ok"] = ok
                 entry["print_window_ok"] = ok  # backward compat
                 entry["capture_strategy"] = strategy
                 entry["rgb_extrema"] = ext
-                if annotate or grid:
-                    ann_path = shot.with_name(shot.stem + "_som.png")
-                    render_annotated_image(
-                        img,
-                        elements if annotate else [],
-                        show_grid=grid,
-                        grid_step=grid_step,
-                        out_path=ann_path,
+
+            # Fuse native Windows WinRT OCR labels into unlabeled owner-drawn controls
+            if ocr_enrich or add_unmatched_ocr:
+                ocr_img = img
+                if ocr_img is None:
+                    _, _, ocr_img = capture_window_image(w["hwnd"], crop_dwm=True, prefer_gpu=prefer_gpu)
+                try:
+                    ocr_res = run_windows_ocr(ocr_img, lang="auto")
+                    elements = enrich_elements_with_ocr(
+                        elements,
+                        ocr_res,
+                        w["visual_rect"],
+                        add_unmatched_ocr=add_unmatched_ocr,
                     )
-                    entry["annotated_screenshot"] = str(ann_path)
+                    entry["ocr_enriched"] = True
+                except Exception as exc:  # noqa: BLE001
+                    entry["ocr_enrich_error"] = str(exc)
+
+            self._prev_elements_cache[w["hwnd"]] = prev_els
+            self._elements_cache[w["hwnd"]] = elements
+
+            if include_delta and prev_els:
+                entry["delta"] = compute_state_delta(prev_els, elements)
+
+            entry["element_count"] = len(elements)
+            if compact_elements_only:
+                entry["elements_compact"] = format_compact_elements(elements)
+            else:
+                entry["elements"] = elements
+                entry["elements_compact"] = format_compact_elements(elements)
+
+            if capture and shot is not None and img is not None and (annotate or grid):
+                ann_path = shot.with_name(shot.stem + "_som.png")
+                render_annotated_image(
+                    img,
+                    elements if annotate else [],
+                    show_grid=grid,
+                    grid_step=grid_step,
+                    out_path=ann_path,
+                )
+                entry["annotated_screenshot"] = str(ann_path)
 
             if include_raw_trees:
                 entry["win32_children"] = win32_children
@@ -459,6 +544,11 @@ class GuiSessionController:
                 max_nodes=int(payload.get("max_nodes", 120)),
                 include_raw_trees=bool(payload.get("include_raw_trees", True)),
                 allow_screen_fallback=bool(payload.get("allow_screen_fallback", False)),
+                prefer_gpu=bool(payload.get("prefer_gpu", False)),
+                ocr_enrich=bool(payload.get("ocr_enrich", False)),
+                add_unmatched_ocr=bool(payload.get("add_unmatched_ocr", False)),
+                include_delta=bool(payload.get("delta", False)),
+                compact_elements_only=bool(payload.get("compact_only", False)),
             )
         )
 
@@ -474,6 +564,7 @@ class GuiSessionController:
                 out,
                 crop_dwm=bool(payload.get("crop_dwm", True)),
                 allow_screen_fallback=bool(payload.get("allow_screen_fallback", False)),
+                prefer_gpu=bool(payload.get("prefer_gpu", False)),
             )
             ann_str = None
             if payload.get("annotate") or payload.get("grid"):
@@ -575,10 +666,29 @@ class GuiSessionController:
                     child_hwnd=payload.get("child_hwnd"),
                     child_idx=payload.get("child_idx"),
                 )
-                res = click_grounded_element(
-                    w["hwnd"], el, how, double=double, right=right, middle=middle, input_mode=mode
+                res = click_grounded_self_healing(
+                    w["hwnd"],
+                    el,
+                    how,
+                    pids=self._active_pids(),
+                    double=double,
+                    right=right,
+                    middle=middle,
+                    input_mode=mode,
+                    self_heal=bool(payload.get("self_heal", True)),
                 )
                 target_desc = how
+
+            rec_step: dict[str, Any] = {"action": "click", "window_cls": w["cls"]}
+            for k in ("name", "automation_id", "ocr_text", "image", "x", "y", "double", "right"):
+                if payload.get(k):
+                    rec_step[k] = payload[k]
+            if not any(k in rec_step for k in ("name", "automation_id", "ocr_text", "image", "x")):
+                if res.get("name"):
+                    rec_step["name"] = res["name"]
+                elif payload.get("ref") is not None:
+                    rec_step["ref"] = payload["ref"]
+            self.recorded_steps.append(rec_step)
 
             if res.get("screen_xy"):
                 self.last_click = {"screen_xy": res["screen_xy"], "ts": time.time()}
@@ -751,6 +861,19 @@ class GuiSessionController:
             if wait_after > 0:
                 time.sleep(wait_after)
             preview = "***" if secret else text
+            rec_type: dict[str, Any] = {
+                "action": "type",
+                "window_cls": w["cls"],
+                "text": "***" if secret else text,
+                "secret": secret,
+                "mode": mode,
+            }
+            for k in ("name", "automation_id", "control_type", "x", "y", "press_enter"):
+                if payload.get(k):
+                    rec_type[k] = payload[k]
+            if payload.get("ref") is not None and not any(k in rec_type for k in ("name", "automation_id", "control_type", "x")):
+                rec_type["ref"] = payload["ref"]
+            self.recorded_steps.append(rec_type)
             out: dict[str, Any] = {
                 "action": "type",
                 "text_preview": preview,
@@ -781,6 +904,7 @@ class GuiSessionController:
                     target = int(el["hwnd"])
             key_name = str(payload.get("key", ""))
             res = send_key(target, key_name, input_mode=eff)
+            self.recorded_steps.append({"action": "key", "window_cls": w["cls"], "key": key_name})
             wait_after = float(payload.get("wait_after", 0.5))
             if wait_after > 0:
                 time.sleep(wait_after)
@@ -876,6 +1000,8 @@ class GuiSessionController:
                 str(tpl),
                 threshold=float(payload.get("threshold", 0.85)),
                 max_matches=int(payload.get("max_matches", 5)),
+                multi_scale=bool(payload.get("multi_scale", False)),
+                scales=payload.get("scales"),
             )
             return {"window": w, **res}
 
@@ -886,6 +1012,8 @@ class GuiSessionController:
             baseline = payload.get("baseline")
             if not baseline:
                 raise ValueError("Parametro 'baseline' e obrigatorio.")
+            ignore_rects = list(payload.get("ignore_rects") or [])
+            auto_masked: list[list[int]] = []
             if payload.get("current"):
                 cur_source: Any = str(payload["current"])
                 cls_tag = "diff"
@@ -893,6 +1021,11 @@ class GuiSessionController:
             else:
                 w = self._select_target_window(payload)
                 _, _, cur_source = capture_window_image(w["hwnd"], crop_dwm=bool(payload.get("crop_dwm", True)))
+                if payload.get("auto_mask_dynamic"):
+                    time.sleep(0.35)
+                    _, _, cur2 = capture_window_image(w["hwnd"], crop_dwm=bool(payload.get("crop_dwm", True)))
+                    auto_masked = detect_dynamic_rects([cur_source, cur2], channel_tolerance=int(payload.get("channel_tolerance", 8)))
+                    ignore_rects.extend(auto_masked)
                 cls_tag = w["cls"]
                 win_info = w
             out_path = pathlib.Path(payload["out_path"]) if payload.get("out_path") else self._next_shot_path(cls_tag, "diff")
@@ -901,19 +1034,179 @@ class GuiSessionController:
                 current=cur_source,
                 max_diff_ratio=float(payload.get("max_diff_ratio", 0.01)),
                 channel_tolerance=int(payload.get("channel_tolerance", 8)),
-                ignore_rects=payload.get("ignore_rects"),
+                ignore_rects=ignore_rects or None,
                 diff_out_path=out_path,
+                max_shift_px=int(payload.get("max_shift_px", 0)),
+                min_ssim=float(payload["min_ssim"]) if payload.get("min_ssim") is not None else None,
             )
             self._record_event(
                 "diff",
-                f"diff={res['diff_ratio'] * 100:.2f}% ({'PASS' if res['passed'] else 'FAIL'})",
+                f"diff={res['diff_ratio'] * 100:.2f}% SSIM={res['ssim']:.3f} ({'PASS' if res['passed'] else 'FAIL'})",
                 window_cls=cls_tag,
                 passed=res["passed"],
                 diff_png=res.get("diff_png"),
             )
-            return {"window": win_info, **res}
+            return {"window": win_info, "auto_masked_rects": auto_masked, **res}
 
         return self.worker.submit(_do)
+
+    def crop(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Crop & optionally magnify a sub-region or element rect (magnifying glass for fine UI inspection)."""
+
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            _, _, img = capture_window_image(w["hwnd"], crop_dwm=True, prefer_gpu=bool(payload.get("prefer_gpu", False)))
+            if payload.get("rect") and len(payload["rect"]) == 4:
+                rect = [int(v) for v in payload["rect"]]
+            elif all(payload.get(k) is not None for k in ("x1", "y1", "x2", "y2")):
+                rect = [int(payload["x1"]), int(payload["y1"]), int(payload["x2"]), int(payload["y2"])]
+            elif payload.get("ref") is not None or payload.get("name"):
+                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=payload.get("ref") is None)
+                el, _ = resolve_element(elements, ref=payload.get("ref"), name=payload.get("name"))
+                pad = int(payload.get("pad", 12))
+                r = el["rel_rect"]
+                rect = [r[0] - pad, r[1] - pad, r[2] + pad, r[3] + pad]
+            else:
+                raise ValueError("Informe rect=[x1,y1,x2,y2], x1/y1/x2/y2, ref ou name para crop.")
+
+            out_path = self._next_shot_path(w["cls"], "crop")
+            cropped_img, meta = crop_window_region(img, rect, zoom=float(payload.get("zoom", 1.0)), out_path=out_path)
+            out: dict[str, Any] = {"window": w, **meta}
+            if payload.get("run_ocr"):
+                out["ocr"] = run_windows_ocr(cropped_img, lang=str(payload.get("lang", "auto")))
+            self._record_event("crop", f"{w['cls']} rect={meta['source_rect']} zoom={meta['zoom']}x", window_cls=w["cls"], screenshot=str(out_path))
+            return out
+
+        return self.worker.submit(_do)
+
+    def lint(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Run automated Visual Layout Linter on the active window."""
+
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            _, _, img = capture_window_image(w["hwnd"], crop_dwm=True)
+            elements, _, _ = collect_elements(w["hwnd"], max_depth=5, max_nodes=140, include_text_labels=True)
+            ocr_res = run_windows_ocr(img) if payload.get("use_ocr", False) else None
+            out_path = self._next_shot_path(w["cls"], "lint")
+            res = lint_window_layout(
+                w,
+                elements,
+                img,
+                ocr_result=ocr_res,
+                out_path=out_path,
+                check_contrast=bool(payload.get("check_contrast", True)),
+                check_alignment=bool(payload.get("check_alignment", True)),
+            )
+            self._record_event(
+                "lint",
+                f"Layout: {res['error_count']} erros, {res['warning_count']} avisos, {res['info_count']} infos",
+                window_cls=w["cls"],
+                passed=res["passed"],
+                diff_png=res.get("lint_png"),
+            )
+            return res
+
+        return self.worker.submit(_do)
+
+    def select_option(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            option = str(payload.get("option", "")).strip()
+            if not option:
+                raise ValueError("Parametro 'option' e obrigatorio.")
+            elements = self._get_or_collect_elements(w["hwnd"], force_refresh=payload.get("ref") is None)
+            el, how = resolve_element(
+                elements,
+                ref=payload.get("ref"),
+                name=payload.get("name"),
+                automation_id=payload.get("automation_id"),
+                control_type=payload.get("control_type"),
+                child_hwnd=payload.get("child_hwnd"),
+                child_idx=payload.get("child_idx"),
+            )
+            detail = semantic_select_option(w["hwnd"], el, option)
+            self.recorded_steps.append({"action": "select", "window_cls": w["cls"], "name": el.get("name") or payload.get("name"), "option": option})
+            snap = self._inspect_sync(capture=True, annotate=True, include_raw_trees=False) if payload.get("capture", True) else None
+            self._record_event("select", f"{w['cls']} ({how}) -> {option!r}", window_cls=w["cls"], snap=snap)
+            out: dict[str, Any] = {"action": "select", "window": w, "detail": detail}
+            if snap:
+                out["state"] = snap
+            return out
+
+        return self.worker.submit(_do)
+
+    def set_checkbox(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            checked = bool(payload.get("checked", True))
+            elements = self._get_or_collect_elements(w["hwnd"], force_refresh=payload.get("ref") is None)
+            el, how = resolve_element(
+                elements,
+                ref=payload.get("ref"),
+                name=payload.get("name"),
+                automation_id=payload.get("automation_id"),
+                control_type=payload.get("control_type") or "CheckBox",
+                child_hwnd=payload.get("child_hwnd"),
+                child_idx=payload.get("child_idx"),
+            )
+            detail = semantic_set_checkbox(w["hwnd"], el, checked=checked)
+            self.recorded_steps.append({"action": "checkbox", "window_cls": w["cls"], "name": el.get("name") or payload.get("name"), "checked": checked})
+            snap = self._inspect_sync(capture=True, annotate=True, include_raw_trees=False) if payload.get("capture", True) else None
+            self._record_event("checkbox", f"{w['cls']} ({how}) -> checked={checked}", window_cls=w["cls"], snap=snap)
+            out: dict[str, Any] = {"action": "checkbox", "window": w, "detail": detail}
+            if snap:
+                out["state"] = snap
+            return out
+
+        return self.worker.submit(_do)
+
+    def read_table(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            el = None
+            if any(payload.get(k) is not None for k in ("ref", "name", "automation_id")):
+                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=payload.get("ref") is None)
+                el, _ = resolve_element(elements, ref=payload.get("ref"), name=payload.get("name"), automation_id=payload.get("automation_id"))
+            res = semantic_read_table(
+                w["hwnd"],
+                el=el,
+                use_ocr_fallback=bool(payload.get("use_ocr_fallback", True)),
+                max_rows=int(payload.get("max_rows", 100)),
+            )
+            return {"window": w, **res}
+
+        return self.worker.submit(_do)
+
+    def file_dialog(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            fp = str(payload.get("file_path") or payload.get("path") or "").strip()
+            if not fp:
+                raise ValueError("Parametro 'file_path' (ou 'path') e obrigatorio.")
+            res = handle_file_dialog(self._require_pids(), fp, confirm_button=payload.get("confirm_button"))
+            self.recorded_steps.append({"action": "file_dialog", "file_path": fp, "confirm_button": payload.get("confirm_button")})
+            self._record_event("file_dialog", f"Arquivo: {pathlib.Path(fp).name}")
+            return res
+
+        return self.worker.submit(_do)
+
+    def clipboard(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            act = str(payload.get("clipboard_action") or payload.get("op") or payload.get("action") or ("set" if "text" in payload and payload["text"] is not None else "get")).lower()
+            if act == "set":
+                return clipboard_set(str(payload.get("text", "")))
+            return {"text": clipboard_get()}
+
+        return self.worker.submit(_do)
+
+    def export_scenario(self, payload: dict[str, Any]) -> dict[str, Any]:
+        name = str(payload.get("name") or f"recorded_{time.strftime('%Y%m%d_%H%M%S')}")
+        out_path = payload.get("out_path") or (self.out_dir / f"{name}.json")
+        return export_recorded_scenario(
+            name=name,
+            recorded_steps=self.recorded_steps,
+            out_path=out_path,
+            append_no_crash=bool(payload.get("append_no_crash", True)),
+        )
 
     def wait(self, payload: dict[str, Any]) -> dict[str, Any]:
         def _do() -> dict[str, Any]:
@@ -1093,10 +1386,16 @@ class GuiSessionController:
         if self.sandbox:
             sb_res = self.sandbox.cleanup()
 
+        desktop_closed = False
+        if self.isolated_desktop is not None:
+            desktop_closed = self.isolated_desktop.close()
+            self.isolated_desktop = None
+
         res = {
             "detached": bool(self.attached and not kill_attached),
             "killed_pid": self.root_pid if killed_pids else None,
             "killed_pids": killed_pids,
+            "isolated_desktop_closed": desktop_closed,
             **sb_res,
         }
         self.proc = None
@@ -1104,6 +1403,7 @@ class GuiSessionController:
         self.attached = False
         self.sandbox = None
         self._elements_cache.clear()
+        self._prev_elements_cache.clear()
         return res
 
     def stop(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1196,6 +1496,7 @@ def serve(port: int, out_dir: str | pathlib.Path) -> None:
                     "/windows": controller.list_windows,
                     "/inspect": controller.inspect,
                     "/screenshot": controller.screenshot,
+                    "/crop": controller.crop,
                     "/click": controller.click,
                     "/hover": controller.hover,
                     "/drag": controller.drag,
@@ -1204,12 +1505,19 @@ def serve(port: int, out_dir: str | pathlib.Path) -> None:
                     "/key": controller.key,
                     "/menu": controller.menu,
                     "/window": controller.window,
+                    "/select": controller.select_option,
+                    "/checkbox": controller.set_checkbox,
+                    "/table": controller.read_table,
+                    "/file-dialog": controller.file_dialog,
+                    "/clipboard": controller.clipboard,
                     "/ocr": controller.ocr,
                     "/find-image": controller.find_image,
                     "/diff": controller.diff,
+                    "/lint": controller.lint,
                     "/wait": controller.wait,
                     "/assert": controller.assert_state,
                     "/query": controller.query,
+                    "/export-scenario": controller.export_scenario,
                 }
                 if self.path in routes:
                     self._send_json(200, routes[self.path](payload))

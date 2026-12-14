@@ -745,13 +745,22 @@ def capture_window_image(
     hwnd: int,
     crop_dwm: bool = True,
     allow_screen_fallback: bool = False,
+    prefer_gpu: bool = False,
 ) -> tuple[bool, str, Image.Image]:
-    """Capture hwnd using a multi-strategy cascade (PW_RENDERFULLCONTENT -> PrintWindow(0) -> WM_PRINT -> BitBlt)."""
+    """Capture hwnd via cascade: PW_RENDERFULLCONTENT -> PrintWindow(0) -> WM_PRINT -> WGC/mss GPU -> BitBlt."""
     if u32.IsIconic(hwnd):
         img = Image.new("RGB", (480, 120), (30, 41, 59))
         draw = ImageDraw.Draw(img)
         draw.text((20, 48), f"Window HWND={hwnd} is minimized (iconic)", fill=(248, 250, 252))
         return False, "minimized", img
+
+    if prefer_gpu:
+        from win_gui_agent.capture_wgc import capture_window_gpu
+
+        vrect = get_visual_rect(hwnd) if crop_dwm else get_rect(hwnd)
+        gpu_strat, gpu_img = capture_window_gpu(hwnd, vrect)
+        if gpu_img is not None and not _is_solid_image(gpu_img):
+            return True, gpu_strat, gpu_img
 
     l, t, r, b = get_rect(hwnd)
     width = max(1, r - l)
@@ -793,19 +802,27 @@ def capture_window_image(
                     ok = True
                     strategy = "wm_print"
 
-        # Strategy 4: Optional BitBlt desktop crop (only when explicitly enabled)
+        # Strategy 4: GPU/mss/WGC & BitBlt fallback when PrintWindow yields blank frame (DirectX/OpenGL/Electron GPU)
         if allow_screen_fallback and (not ok or img is None or _is_solid_image(img)):
-            screen_dc = u32.GetDC(0)
-            if screen_dc:
-                try:
-                    if g32.BitBlt(mfc_dc, 0, 0, width, height, screen_dc, l, t, SRCCOPY):
-                        cand = _bitmap_to_pil(mfc_dc, bmp, width, height)
-                        if img is None or not _is_solid_image(cand):
-                            img = cand
-                            ok = True
-                            strategy = "bitblt_screen"
-                finally:
-                    u32.ReleaseDC(0, screen_dc)
+            from win_gui_agent.capture_wgc import capture_window_gpu
+
+            gpu_strat, gpu_img = capture_window_gpu(hwnd, (l, t, r, b))
+            if gpu_img is not None and not _is_solid_image(gpu_img):
+                img = gpu_img
+                ok = True
+                strategy = gpu_strat
+            else:
+                screen_dc = u32.GetDC(0)
+                if screen_dc:
+                    try:
+                        if g32.BitBlt(mfc_dc, 0, 0, width, height, screen_dc, l, t, SRCCOPY):
+                            cand = _bitmap_to_pil(mfc_dc, bmp, width, height)
+                            if img is None or not _is_solid_image(cand):
+                                img = cand
+                                ok = True
+                                strategy = "bitblt_screen"
+                    finally:
+                        u32.ReleaseDC(0, screen_dc)
 
         if img is None:
             img = _bitmap_to_pil(mfc_dc, bmp, width, height)
@@ -831,9 +848,10 @@ def capture_window_png(
     out_path: pathlib.Path,
     crop_dwm: bool = True,
     allow_screen_fallback: bool = False,
+    prefer_gpu: bool = False,
 ) -> tuple[bool, str, list[list[int]], Image.Image]:
     ok, strategy, img = capture_window_image(
-        hwnd, crop_dwm=crop_dwm, allow_screen_fallback=allow_screen_fallback
+        hwnd, crop_dwm=crop_dwm, allow_screen_fallback=allow_screen_fallback, prefer_gpu=prefer_gpu
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_path)
@@ -1068,6 +1086,12 @@ def click_at_screen(
         "client_xy": [cx, cy],
         "screen_xy": [screen_x, screen_y],
     }
+
+
+def bm_click_timeout(hwnd: int, timeout_ms: int = 500) -> bool:
+    """Safe non-blocking BM_CLICK via SendMessageTimeoutW (prevents modal dialog deadlocks)."""
+    res = ctypes.c_size_t()
+    return bool(u32.SendMessageTimeoutW(hwnd, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, timeout_ms, ctypes.byref(res)))
 
 
 def hover_at_screen(parent_hwnd: int, screen_x: int, screen_y: int, input_mode: str = "background") -> dict[str, Any]:

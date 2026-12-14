@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CLI client for WinGuiAgent (talks to localhost HTTP daemon, runs JSON scenarios, or starts MCP server)."""
+"""CLI client for WinGuiAgent (HTTP daemon client, JSON scenario runner, human recorder, and stdio MCP server)."""
 from __future__ import annotations
 
 import argparse
@@ -11,6 +11,7 @@ from typing import Any
 
 from win_gui_agent import __version__
 from win_gui_agent.daemon import serve
+from win_gui_agent.recorder import record_human_session
 from win_gui_agent.runner import run_scenario
 
 
@@ -62,7 +63,7 @@ def _add_window_selectors(sp: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="win-gui-agent",
-        description="Generic AI-first visual testing, Set-of-Mark grounding & GUI automation driver for Windows.",
+        description="Generic AI-first visual testing, Set-of-Mark grounding, OCR, visual diff & GUI automation driver for Windows.",
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -82,18 +83,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--all", action="store_true", help="List all visible windows across desktop.")
     sp.add_argument("--include-minimized", action="store_true")
 
-    sp = sub.add_parser("start", help="Launch ANY Windows executable (optional sandbox: none/tempdir/firebird_sky).")
+    sp = sub.add_parser("start", help="Launch ANY Windows executable (optional sandbox or isolated Win32 desktop).")
     sp.add_argument("--port", type=int, default=18765)
     sp.add_argument("--exe", help="Path or command name of executable (e.g. notepad.exe, D:\\app\\MyApp.exe).")
     sp.add_argument("--profile", help="Optional JSON profile path.")
     sp.add_argument("--sandbox", choices=["none", "tempdir", "firebird_sky"], help="Optional sandbox provider.")
     sp.add_argument("--input-mode", choices=["auto", "background", "uia", "foreground"], default="auto")
+    sp.add_argument("--isolated-desktop", action="store_true", help="Run inside a dedicated Win32 desktop (CreateDesktopW).")
     sp.add_argument("--cwd", help="Working directory override.")
     sp.add_argument("--env", action="append", default=[], help="Extra env var KEY=VALUE (repeatable).")
     sp.add_argument("--arg", action="append", default=[], help="Extra CLI argument for target exe (repeatable).")
     sp.add_argument("--seed-file", action="append", default=[], help="Seed file to copy into tempdir sandbox.")
     sp.add_argument("--isolate-appdata", action="store_true", help="Redirect APPDATA/LOCALAPPDATA to tempdir sandbox.")
-    # Optional Firebird/Sky sandbox overrides
     sp.add_argument("--fdb", help="(Optional) Source Firebird .fdb -> auto-enables firebird_sky sandbox.")
     sp.add_argument("--fb-port", type=int)
     sp.add_argument("--reg-base-key")
@@ -102,6 +103,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-capture", action="store_true")
     sp.add_argument("--no-annotate", action="store_true")
     sp.add_argument("--grid", action="store_true")
+    sp.add_argument("--ocr-enrich", action="store_true", help="Fuse WinRT OCR labels into unlabeled controls.")
+    sp.add_argument("--prefer-gpu", action="store_true", help="Prefer GPU/mss/WGC capture backend.")
 
     sp = sub.add_parser("attach", help="Attach to an already-running app (does not kill it on stop).")
     sp.add_argument("--port", type=int, default=18765)
@@ -114,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-annotate", action="store_true")
     sp.add_argument("--grid", action="store_true")
 
-    sp = sub.add_parser("inspect", help="Inspect windows, unified Set-of-Mark elements, and screenshots.")
+    sp = sub.add_parser("inspect", help="Inspect windows, unified SoM elements (with optional OCR fusion & delta), and screenshots.")
     sp.add_argument("--port", type=int, default=18765)
     sp.add_argument("--cls")
     sp.add_argument("--title")
@@ -124,10 +127,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-annotate", action="store_true")
     sp.add_argument("--grid", action="store_true", help="Draw pixel coordinate grid overlay.")
     sp.add_argument("--grid-step", type=int, default=100)
+    sp.add_argument("--ocr-enrich", action="store_true", help="Label unlabeled owner-drawn controls via Windows WinRT OCR.")
+    sp.add_argument("--add-ocr-targets", action="store_true", help="Include standalone OCR text lines as clickable refs.")
+    sp.add_argument("--delta", action="store_true", help="Include added/removed/changed controls since previous inspect.")
     sp.add_argument("--compact", action="store_true", help="Omit raw win32_children/uia_tree for token savings.")
     sp.add_argument("--screen-fallback", action="store_true")
+    sp.add_argument("--prefer-gpu", action="store_true")
 
-    sp = sub.add_parser("screenshot", help="Capture PNG (plus optional SoM / grid) of a window.")
+    sp = sub.add_parser("screenshot", help="Capture PNG (plus optional SoM / grid / GPU backend) of a window.")
     _add_window_selectors(sp)
     sp.add_argument("--filename")
     sp.add_argument("--annotate", action="store_true")
@@ -135,10 +142,30 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--grid-step", type=int, default=100)
     sp.add_argument("--no-crop-dwm", action="store_true")
     sp.add_argument("--screen-fallback", action="store_true")
+    sp.add_argument("--prefer-gpu", action="store_true")
 
-    sp = sub.add_parser("click", help="Click by SoM --ref, --name, --automation-id, --ocr-text, --image, or --x/--y.")
+    sp = sub.add_parser("crop", help="Zoom/crop a sub-region or around an element ref (magnifying glass).")
     _add_window_selectors(sp)
-    sp.add_argument("--ref", type=int, help="Set-of-Mark element ref number from inspect.")
+    sp.add_argument("--ref", type=int)
+    sp.add_argument("--name")
+    sp.add_argument("--x1", type=int)
+    sp.add_argument("--y1", type=int)
+    sp.add_argument("--x2", type=int)
+    sp.add_argument("--y2", type=int)
+    sp.add_argument("--pad", type=int, default=12)
+    sp.add_argument("--zoom", type=float, default=1.5)
+    sp.add_argument("--ocr", action="store_true", help="Also run Windows OCR on the cropped region.")
+    sp.add_argument("--lang", default="auto")
+
+    sp = sub.add_parser("lint", help="Run automated Visual Layout Linter (overlap, clipping, truncation, contrast, alignment).")
+    _add_window_selectors(sp)
+    sp.add_argument("--ocr", action="store_true", help="Enable OCR text truncation comparison.")
+    sp.add_argument("--no-contrast", action="store_true")
+    sp.add_argument("--no-alignment", action="store_true")
+
+    sp = sub.add_parser("click", help="Self-healing click by SoM --ref, --name, --automation-id, --ocr-text, --image, or --x/--y.")
+    _add_window_selectors(sp)
+    sp.add_argument("--ref", type=int)
     sp.add_argument("--name")
     sp.add_argument("--automation-id")
     sp.add_argument("--control-type")
@@ -154,6 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--right", action="store_true")
     sp.add_argument("--middle", action="store_true")
     sp.add_argument("--input-mode", choices=["auto", "background", "uia", "foreground"])
+    sp.add_argument("--no-self-heal", action="store_true")
     sp.add_argument("--wait", type=float, default=0.6)
     sp.add_argument("--no-capture", action="store_true")
     sp.add_argument("--no-annotate", action="store_true")
@@ -186,7 +214,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("scroll", help="Scroll mouse wheel vertically or horizontally.")
     _add_window_selectors(sp)
-    sp.add_argument("--delta", type=int, default=-3, help="Wheel notches (+ up/right, - down/left).")
+    sp.add_argument("--delta", type=int, default=-3)
     sp.add_argument("--horizontal", action="store_true")
     sp.add_argument("--ref", type=int)
     sp.add_argument("--name")
@@ -239,32 +267,70 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--h", type=int)
     sp.add_argument("--no-capture", action="store_true")
 
-    sp = sub.add_parser("ocr", help="Run native Windows OCR on a window or image file.")
+    sp = sub.add_parser("select", help="Select an option in a ComboBox or ListBox.")
+    _add_window_selectors(sp)
+    sp.add_argument("--ref", type=int)
+    sp.add_argument("--name")
+    sp.add_argument("--automation-id")
+    sp.add_argument("--control-type")
+    sp.add_argument("--option", required=True)
+    sp.add_argument("--no-capture", action="store_true")
+
+    sp = sub.add_parser("checkbox", help="Idempotently check or uncheck a CheckBox control.")
+    _add_window_selectors(sp)
+    sp.add_argument("--ref", type=int)
+    sp.add_argument("--name")
+    sp.add_argument("--automation-id")
+    sp.add_argument("--unchecked", action="store_true", help="Uncheck instead of check.")
+    sp.add_argument("--no-capture", action="store_true")
+
+    sp = sub.add_parser("table", help="Read structured headers & rows from a DataGrid/ListView (with OCR fallback).")
+    _add_window_selectors(sp)
+    sp.add_argument("--ref", type=int)
+    sp.add_argument("--name")
+    sp.add_argument("--automation-id")
+    sp.add_argument("--no-ocr-fallback", action="store_true")
+    sp.add_argument("--max-rows", type=int, default=100)
+
+    sp = sub.add_parser("file-dialog", help="Fill and confirm a standard Windows #32770 Open/Save dialog.")
+    sp.add_argument("--port", type=int, default=18765)
+    sp.add_argument("--path", required=True)
+    sp.add_argument("--confirm", help="Optional button caption override (default Abrir/Salvar/Open/Save).")
+
+    sp = sub.add_parser("clipboard", help="Read or write Windows clipboard text.")
+    sp.add_argument("--port", type=int, default=18765)
+    sp.add_argument("--set", dest="set_text", help="Text to copy into clipboard (omit to read).")
+
+    sp = sub.add_parser("ocr", help="Run persistent native Windows WinRT OCR on a window or image file.")
     _add_window_selectors(sp)
     sp.add_argument("--image", help="Optional path to an image file instead of capturing active window.")
     sp.add_argument("--query", help="Optional text to locate and return bounding boxes for.")
     sp.add_argument("--lang", default="auto")
 
-    sp = sub.add_parser("find-image", help="Locate a template image inside a window via FFT template matching.")
+    sp = sub.add_parser("find-image", help="Locate a template image via exact FFT template matching (multi-scale & alpha mask).")
     _add_window_selectors(sp)
     sp.add_argument("--template", required=True)
     sp.add_argument("--threshold", type=float, default=0.85)
     sp.add_argument("--max-matches", type=int, default=5)
+    sp.add_argument("--multi-scale", action="store_true", help="Test scales 0.75x..1.5x for DPI invariance.")
 
-    sp = sub.add_parser("diff", help="Visual diff against a baseline PNG (generates 3-panel diff image).")
+    sp = sub.add_parser("diff", help="Perceptual & pixel visual diff (SSIM, anti-shift, auto-mask-dynamic, 3-panel PNG).")
     _add_window_selectors(sp)
     sp.add_argument("--baseline", required=True)
     sp.add_argument("--current", help="Optional PNG file instead of live window capture.")
     sp.add_argument("--max-diff", type=float, default=0.01)
     sp.add_argument("--tolerance", type=int, default=8)
+    sp.add_argument("--max-shift", type=int, default=0, help="Subpixel/1-2px shift tolerance.")
+    sp.add_argument("--min-ssim", type=float, default=None, help="Optional minimum SSIM threshold (0..1).")
+    sp.add_argument("--auto-mask-dynamic", action="store_true", help="Auto-detect and mask blinking cursors/clocks.")
     sp.add_argument("--ignore-rect", action="append", default=[], help="x1,y1,x2,y2 region to mask out.")
     sp.add_argument("--out", help="Output path for diff PNG.")
 
     sp = sub.add_parser("wait", help="Wait for window appear/gone, control/text, or visual stability/change.")
     _add_window_selectors(sp)
     sp.add_argument("--gone", action="store_true")
-    sp.add_argument("--stable", action="store_true", help="Wait until screenshot stops changing.")
-    sp.add_argument("--change", action="store_true", help="Wait until screenshot visually changes.")
+    sp.add_argument("--stable", action="store_true")
+    sp.add_argument("--change", action="store_true")
     sp.add_argument("--control-name")
     sp.add_argument("--text")
     sp.add_argument("--threshold", type=float, default=0.003)
@@ -273,7 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--poll", type=float, default=0.4)
     sp.add_argument("--no-capture", action="store_true")
 
-    sp = sub.add_parser("assert", help="Run a visual or functional assertion.")
+    sp = sub.add_parser("assert", help="Run a visual, layout or functional assertion.")
     _add_window_selectors(sp)
     sp.add_argument(
         "--kind",
@@ -287,6 +353,7 @@ def build_parser() -> argparse.ArgumentParser:
             "text_visible",
             "visual_match",
             "template_match",
+            "layout_clean",
             "no_crash",
         ],
     )
@@ -298,18 +365,35 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--exact", action="store_true")
     sp.add_argument("--text")
     sp.add_argument("--use-ocr", action="store_true")
+    sp.add_argument("--strict", action="store_true", help="For layout_clean: also fail on warnings.")
     sp.add_argument("--baseline")
     sp.add_argument("--update-baseline", action="store_true")
     sp.add_argument("--max-diff", type=float, default=0.01)
     sp.add_argument("--tolerance", type=int, default=8)
+    sp.add_argument("--max-shift", type=int, default=0)
+    sp.add_argument("--min-ssim", type=float, default=None)
+    sp.add_argument("--auto-mask-dynamic", action="store_true")
     sp.add_argument("--ignore-rect", action="append", default=[])
     sp.add_argument("--template")
     sp.add_argument("--threshold", type=float, default=0.85)
+    sp.add_argument("--multi-scale", action="store_true")
 
     sp = sub.add_parser("run", help="Run a declarative JSON visual test scenario end-to-end.")
     sp.add_argument("scenario", help="Path to scenario JSON file.")
     sp.add_argument("--out-dir", help="Directory for screenshots, report.json, and replay.html.")
     sp.add_argument("--var", action="append", default=[], help="Variable override KEY=VALUE.")
+
+    sp = sub.add_parser("export-scenario", help="Export recorded session steps from running daemon to a JSON scenario.")
+    sp.add_argument("--port", type=int, default=18765)
+    sp.add_argument("--name")
+    sp.add_argument("--out")
+
+    sp = sub.add_parser("record", help="Launch an exe, record human clicks, and export a runnable JSON scenario.")
+    sp.add_argument("--exe", required=True)
+    sp.add_argument("--out", required=True)
+    sp.add_argument("--arg", action="append", default=[])
+    sp.add_argument("--duration", type=float, default=120.0)
+    sp.add_argument("--name")
 
     sp = sub.add_parser("crash", help="Check for crashes / error dialogs / WER / madExcept.")
     sp.add_argument("--port", type=int, default=18765)
@@ -343,6 +427,16 @@ def main(argv: list[str] | None = None) -> int:
         report = run_scenario(args.scenario, out_dir=args.out_dir, variables=_parse_kv_list(args.var))
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report.get("passed") else 2
+    if args.cmd == "record":
+        res = record_human_session(
+            exe_path=args.exe,
+            out_path=args.out,
+            args=args.arg,
+            duration_s=args.duration,
+            scenario_name=args.name,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
 
     try:
         if args.cmd == "health":
@@ -358,6 +452,7 @@ def main(argv: list[str] | None = None) -> int:
                     "profile": args.profile,
                     "sandbox": args.sandbox,
                     "input_mode": args.input_mode,
+                    "isolated_desktop": args.isolated_desktop,
                     "cwd": args.cwd,
                     "env": _parse_kv_list(args.env),
                     "extra_args": args.arg,
@@ -371,6 +466,8 @@ def main(argv: list[str] | None = None) -> int:
                     "capture": not args.no_capture,
                     "annotate": not args.no_annotate,
                     "grid": args.grid,
+                    "ocr_enrich": args.ocr_enrich,
+                    "prefer_gpu": args.prefer_gpu,
                 },
             )
         elif args.cmd == "attach":
@@ -401,8 +498,12 @@ def main(argv: list[str] | None = None) -> int:
                     "annotate": not args.no_annotate,
                     "grid": args.grid,
                     "grid_step": args.grid_step,
+                    "ocr_enrich": args.ocr_enrich,
+                    "add_unmatched_ocr": args.add_ocr_targets,
+                    "delta": args.delta,
                     "include_raw_trees": not args.compact,
                     "allow_screen_fallback": args.screen_fallback,
+                    "prefer_gpu": args.prefer_gpu,
                 },
             )
         elif args.cmd == "screenshot":
@@ -419,6 +520,40 @@ def main(argv: list[str] | None = None) -> int:
                     "grid_step": args.grid_step,
                     "crop_dwm": not args.no_crop_dwm,
                     "allow_screen_fallback": args.screen_fallback,
+                    "prefer_gpu": args.prefer_gpu,
+                },
+            )
+        elif args.cmd == "crop":
+            res = _post(
+                args.port,
+                "/crop",
+                {
+                    "hwnd": args.hwnd,
+                    "window_cls": args.cls,
+                    "window_title": args.title,
+                    "ref": args.ref,
+                    "name": args.name,
+                    "x1": args.x1,
+                    "y1": args.y1,
+                    "x2": args.x2,
+                    "y2": args.y2,
+                    "pad": args.pad,
+                    "zoom": args.zoom,
+                    "run_ocr": args.ocr,
+                    "lang": args.lang,
+                },
+            )
+        elif args.cmd == "lint":
+            res = _post(
+                args.port,
+                "/lint",
+                {
+                    "hwnd": args.hwnd,
+                    "window_cls": args.cls,
+                    "window_title": args.title,
+                    "use_ocr": args.ocr,
+                    "check_contrast": not args.no_contrast,
+                    "check_alignment": not args.no_alignment,
                 },
             )
         elif args.cmd == "click":
@@ -445,6 +580,7 @@ def main(argv: list[str] | None = None) -> int:
                     "right": args.right,
                     "middle": args.middle,
                     "input_mode": args.input_mode,
+                    "self_heal": not args.no_self_heal,
                     "wait_after": args.wait,
                     "capture": not args.no_capture,
                     "annotate": not args.no_annotate,
@@ -559,7 +695,7 @@ def main(argv: list[str] | None = None) -> int:
                     "hwnd": args.hwnd,
                     "window_cls": args.cls,
                     "window_title": args.title,
-                    "action": action,
+                    "menu_action": action,
                     "path": args.invoke or "",
                     "wait_after": args.wait,
                     "capture": not args.no_capture,
@@ -573,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
                     "hwnd": args.hwnd,
                     "window_cls": args.cls,
                     "window_title": args.title,
-                    "action": args.action,
+                    "window_action": args.action,
                     "x": args.x,
                     "y": args.y,
                     "w": args.w,
@@ -581,6 +717,57 @@ def main(argv: list[str] | None = None) -> int:
                     "capture": not args.no_capture,
                 },
             )
+        elif args.cmd == "select":
+            res = _post(
+                args.port,
+                "/select",
+                {
+                    "hwnd": args.hwnd,
+                    "window_cls": args.cls,
+                    "window_title": args.title,
+                    "ref": args.ref,
+                    "name": args.name,
+                    "automation_id": args.automation_id,
+                    "control_type": args.control_type,
+                    "option": args.option,
+                    "capture": not args.no_capture,
+                },
+            )
+        elif args.cmd == "checkbox":
+            res = _post(
+                args.port,
+                "/checkbox",
+                {
+                    "hwnd": args.hwnd,
+                    "window_cls": args.cls,
+                    "window_title": args.title,
+                    "ref": args.ref,
+                    "name": args.name,
+                    "automation_id": args.automation_id,
+                    "checked": not args.unchecked,
+                    "capture": not args.no_capture,
+                },
+            )
+        elif args.cmd == "table":
+            res = _post(
+                args.port,
+                "/table",
+                {
+                    "hwnd": args.hwnd,
+                    "window_cls": args.cls,
+                    "window_title": args.title,
+                    "ref": args.ref,
+                    "name": args.name,
+                    "automation_id": args.automation_id,
+                    "use_ocr_fallback": not args.no_ocr_fallback,
+                    "max_rows": args.max_rows,
+                },
+            )
+        elif args.cmd == "file-dialog":
+            res = _post(args.port, "/file-dialog", {"file_path": args.path, "confirm_button": args.confirm})
+        elif args.cmd == "clipboard":
+            payload = {"clipboard_action": "set", "text": args.set_text} if args.set_text is not None else {"clipboard_action": "get"}
+            res = _post(args.port, "/clipboard", payload)
         elif args.cmd == "ocr":
             res = _post(
                 args.port,
@@ -605,6 +792,7 @@ def main(argv: list[str] | None = None) -> int:
                     "template": args.template,
                     "threshold": args.threshold,
                     "max_matches": args.max_matches,
+                    "multi_scale": args.multi_scale,
                 },
             )
         elif args.cmd == "diff":
@@ -619,6 +807,9 @@ def main(argv: list[str] | None = None) -> int:
                     "current": args.current,
                     "max_diff_ratio": args.max_diff,
                     "channel_tolerance": args.tolerance,
+                    "max_shift_px": args.max_shift,
+                    "min_ssim": args.min_ssim,
+                    "auto_mask_dynamic": args.auto_mask_dynamic,
                     "ignore_rects": _parse_ignore_rects(args.ignore_rect),
                     "out_path": args.out,
                 },
@@ -660,17 +851,24 @@ def main(argv: list[str] | None = None) -> int:
                     "exact": args.exact,
                     "text": args.text,
                     "use_ocr": args.use_ocr,
+                    "strict": args.strict,
                     "baseline": args.baseline,
                     "update_baseline": args.update_baseline,
                     "max_diff_ratio": args.max_diff,
                     "channel_tolerance": args.tolerance,
+                    "max_shift_px": args.max_shift,
+                    "min_ssim": args.min_ssim,
+                    "auto_mask_dynamic": args.auto_mask_dynamic,
                     "ignore_rects": _parse_ignore_rects(args.ignore_rect),
                     "template": args.template,
                     "threshold": args.threshold,
+                    "multi_scale": args.multi_scale,
                 },
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res.get("passed") else 2
+        elif args.cmd == "export-scenario":
+            res = _post(args.port, "/export-scenario", {"name": args.name, "out_path": args.out})
         elif args.cmd == "crash":
             res = _post(args.port, "/crash", {})
         elif args.cmd == "madexcept":

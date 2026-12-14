@@ -68,6 +68,7 @@ def run_scenario(
         "windows": ctrl.list_windows,
         "inspect": ctrl.inspect,
         "screenshot": ctrl.screenshot,
+        "crop": ctrl.crop,
         "click": ctrl.click,
         "hover": ctrl.hover,
         "drag": ctrl.drag,
@@ -76,12 +77,19 @@ def run_scenario(
         "key": ctrl.key,
         "menu": ctrl.menu,
         "window": ctrl.window,
+        "select": ctrl.select_option,
+        "checkbox": ctrl.set_checkbox,
+        "table": ctrl.read_table,
+        "file_dialog": ctrl.file_dialog,
+        "clipboard": ctrl.clipboard,
         "ocr": ctrl.ocr,
         "find_image": ctrl.find_image,
         "diff": ctrl.diff,
+        "lint": ctrl.lint,
         "wait": ctrl.wait,
         "assert": ctrl.assert_state,
         "query": ctrl.query,
+        "export_scenario": ctrl.export_scenario,
         "stop": ctrl.stop,
     }
 
@@ -101,7 +109,7 @@ def run_scenario(
                     passed = not bool(res.get("detected"))
                 elif action in dispatch:
                     res = dispatch[action](step)
-                    if action in ("assert", "diff"):
+                    if action in ("assert", "diff", "lint"):
                         passed = bool(res.get("passed", False))
                     else:
                         passed = True
