@@ -84,6 +84,8 @@ from win_gui_agent.win32_backend import (
     select_window,
     send_key,
     terminate_process_tree,
+    type_into,
+    u32,
 )
 
 
@@ -173,6 +175,7 @@ class GuiSessionController:
         self._elements_cache: dict[int, list[dict[str, Any]]] = {}
         self._prev_elements_cache: dict[int, list[dict[str, Any]]] = {}
         self.last_click: dict[str, Any] | None = None
+        self.last_target_hwnd: int | None = None
         self.last_crash_detected = False
         self.last_mad_except = False
         self._frame_lock = threading.Lock()
@@ -933,6 +936,8 @@ class GuiSessionController:
 
             if res.get("screen_xy"):
                 self.last_click = {"screen_xy": res["screen_xy"], "ts": time.time()}
+            if res.get("target_hwnd"):
+                self.last_target_hwnd = int(res["target_hwnd"])
             return w, res, target_desc
 
         w, res, target_desc = self.worker.submit(_do)
@@ -1082,10 +1087,35 @@ class GuiSessionController:
     def type_text(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._check_policy("type", payload)
 
-        def _do() -> dict[str, Any]:
+        def _do() -> tuple[dict[str, Any], dict[str, Any], str]:
             text = str(payload.get("text", ""))
             secret = bool(payload.get("secret", False))
             mode = str(payload.get("mode", "auto"))
+            click_first = bool(payload.get("click_first", True))
+            silent = bool(payload.get("silent", False))
+            no_steal = bool(payload["no_steal"]) if "no_steal" in payload else self.no_steal
+
+            # Ultra-fast path for live interactive remote typing directly to a known child HWND
+            direct_hwnd = payload.get("child_hwnd")
+            if direct_hwnd is None and payload.get("use_last_target") and self.last_target_hwnd and u32.IsWindow(self.last_target_hwnd):
+                direct_hwnd = self.last_target_hwnd
+            if direct_hwnd is not None and not any(
+                payload.get(k) is not None for k in ("ref", "name", "automation_id", "control_type", "child_idx")
+            ):
+                thw = int(direct_hwnd)
+                res = type_into(
+                    thw,
+                    text=text,
+                    clear=bool(payload.get("clear", False if not click_first else True)),
+                    mode="char" if mode == "auto" and not click_first else mode,
+                    press_enter=bool(payload.get("press_enter", False)),
+                    no_steal=no_steal,
+                    click_first=click_first,
+                )
+                self.last_target_hwnd = thw
+                preview = "***" if secret else text
+                w_stub = {"hwnd": thw, "cls": res.get("cls", "")}
+                return w_stub, res, preview
 
             el = None
             how = ""
@@ -1100,7 +1130,6 @@ class GuiSessionController:
                 w, waited_s = self._select_target_window_with_wait(payload)
 
             t_type0 = time.perf_counter()
-            no_steal = bool(payload["no_steal"]) if "no_steal" in payload else self.no_steal
             res = type_into_grounded_element(
                 w["hwnd"],
                 text=text,
@@ -1112,30 +1141,34 @@ class GuiSessionController:
                 mode=mode,
                 press_enter=bool(payload.get("press_enter", False)),
                 no_steal=no_steal,
+                click_first=click_first,
             )
             if waited_s > 0:
                 res["auto_waited_s"] = waited_s
             self.perf.record("type", self._active_pids(), latency_ms=(time.perf_counter() - t_type0) * 1000.0)
             if res.get("screen_xy"):
                 self.last_click = {"screen_xy": res["screen_xy"], "ts": time.time()}
+            if res.get("target_hwnd"):
+                self.last_target_hwnd = int(res["target_hwnd"])
             preview = "***" if secret else text
-            rec_type: dict[str, Any] = {
-                "action": "type",
-                "window_cls": w["cls"],
-                "text": "***" if secret else text,
-                "secret": secret,
-                "mode": mode,
-            }
-            for k in ("name", "automation_id", "control_type", "x", "y", "press_enter"):
-                if payload.get(k):
-                    rec_type[k] = payload[k]
-            if payload.get("ref") is not None and not any(k in rec_type for k in ("name", "automation_id", "control_type", "x")):
-                rec_type["ref"] = payload["ref"]
-            self.recorded_steps.append(rec_type)
+            if not silent:
+                rec_type: dict[str, Any] = {
+                    "action": "type",
+                    "window_cls": w["cls"],
+                    "text": "***" if secret else text,
+                    "secret": secret,
+                    "mode": mode,
+                }
+                for k in ("name", "automation_id", "control_type", "x", "y", "press_enter"):
+                    if payload.get(k):
+                        rec_type[k] = payload[k]
+                if payload.get("ref") is not None and not any(k in rec_type for k in ("name", "automation_id", "control_type", "x")):
+                    rec_type["ref"] = payload["ref"]
+                self.recorded_steps.append(rec_type)
             return w, res, preview
 
         w, res, preview = self.worker.submit(_do)
-        wait_after = float(payload.get("wait_after", 0.4))
+        wait_after = float(payload.get("wait_after", 0.0 if payload.get("silent") else 0.4))
         if wait_after > 0:
             time.sleep(wait_after)
         out: dict[str, Any] = {
@@ -1155,32 +1188,43 @@ class GuiSessionController:
                 )
             )
             out["state"] = snap
-        self._record_event("type", f"{w['cls']} <- {preview!r}", window_cls=w["cls"], snap=snap)
+        if not payload.get("silent"):
+            self._record_event("type", f"{w['cls']} <- {preview!r}", window_cls=w["cls"], snap=snap)
         return out
 
     def key(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._check_policy("key", payload)
 
-        def _do() -> dict[str, Any]:
-            w = self._select_target_window(payload)
+        def _do() -> tuple[dict[str, Any], dict[str, Any], str]:
             mode = str(payload.get("input_mode") or self.profile.input_mode or "background")
             eff = "foreground" if mode == "foreground" else "background"
-            target = w["hwnd"]
-            if payload.get("child_hwnd") is not None:
-                target = int(payload["child_hwnd"])
-            elif payload.get("ref") is not None:
-                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=False)
-                el, _ = resolve_element(elements, ref=payload["ref"])
-                if el.get("hwnd"):
-                    target = int(el["hwnd"])
             key_name = str(payload.get("key", ""))
             no_steal = bool(payload["no_steal"]) if "no_steal" in payload else self.no_steal
-            res = send_key(target, key_name, input_mode=eff, no_steal=no_steal)
-            self.recorded_steps.append({"action": "key", "window_cls": w["cls"], "key": key_name})
+            silent = bool(payload.get("silent", False))
+
+            direct_hwnd = payload.get("child_hwnd")
+            if direct_hwnd is None and payload.get("use_last_target") and self.last_target_hwnd and u32.IsWindow(self.last_target_hwnd):
+                direct_hwnd = self.last_target_hwnd
+            if direct_hwnd is not None and payload.get("ref") is None:
+                target = int(direct_hwnd)
+                res = send_key(target, key_name, input_mode=eff, no_steal=no_steal)
+                w = {"hwnd": target, "cls": ""}
+            else:
+                w = self._select_target_window(payload)
+                target = w["hwnd"]
+                if payload.get("ref") is not None:
+                    elements = self._get_or_collect_elements(w["hwnd"], force_refresh=False)
+                    el, _ = resolve_element(elements, ref=payload["ref"])
+                    if el.get("hwnd"):
+                        target = int(el["hwnd"])
+                res = send_key(target, key_name, input_mode=eff, no_steal=no_steal)
+
+            if not silent:
+                self.recorded_steps.append({"action": "key", "window_cls": w["cls"], "key": key_name})
             return w, res, key_name
 
         w, res, key_name = self.worker.submit(_do)
-        wait_after = float(payload.get("wait_after", 0.5))
+        wait_after = float(payload.get("wait_after", 0.0 if payload.get("silent") else 0.5))
         if wait_after > 0:
             time.sleep(wait_after)
         out: dict[str, Any] = {"action": "key", "window": w, "detail": res}
@@ -1195,7 +1239,8 @@ class GuiSessionController:
                 )
             )
             out["state"] = snap
-        self._record_event("key", f"{w['cls']} -> {key_name}", window_cls=w["cls"], snap=snap)
+        if not payload.get("silent"):
+            self._record_event("key", f"{w['cls']} -> {key_name}", window_cls=w["cls"], snap=snap)
         return out
 
     def menu(self, payload: dict[str, Any]) -> dict[str, Any]:

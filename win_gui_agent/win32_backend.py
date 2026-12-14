@@ -1354,6 +1354,13 @@ def send_key(target_hwnd: int, key: str, input_mode: str = "background", no_stea
     for m in mods:
         u32.PostMessageW(target_hwnd, WM_KEYDOWN, MODIFIER_VKS[m], 0)
     u32.PostMessageW(target_hwnd, down_msg, vk, alt_bit)
+    # Native Win32/Delphi/DevExpress Edit controls process Backspace/Space on WM_CHAR (not WM_KEYDOWN alone).
+    # Avoid sending WM_CHAR(0x08) to TkChild/custom engines that already erase on WM_KEYDOWN.
+    if not mods and vk in (0x08, 0x20):
+        cls_l = get_class_name(target_hwnd).lower()
+        is_native_edit = any(k in cls_l for k in ("edit", "memo", "richedit", "scintilla", "combobox")) and "tk" not in cls_l
+        if is_native_edit:
+            u32.PostMessageW(target_hwnd, WM_CHAR, vk, 0)
     time.sleep(0.02)
     u32.PostMessageW(target_hwnd, up_msg, vk, 0xC0000001 | alt_bit)
     for m in reversed(mods):
@@ -1371,6 +1378,7 @@ def type_into(
     uia_node: Any = None,
     screen_xy: list[int] | None = None,
     no_steal: bool = False,
+    click_first: bool = True,
 ) -> dict[str, Any]:
     """Type text into a control using auto/char/settext/uia/sendinput strategies."""
     _enforce_no_steal_input(mode, no_steal, "type")
@@ -1428,17 +1436,19 @@ def type_into(
             "screen_xy": [sx, sy],
         }
 
-    pt = wt.POINT(sx, sy)
-    u32.ScreenToClient(target_hwnd, ctypes.byref(pt))
-    _post_mouse_click(target_hwnd, pt.x, pt.y, double=False)
-    time.sleep(0.05)
-    focus_window_control(target_hwnd, no_steal=no_steal)
+    if click_first:
+        pt = wt.POINT(sx, sy)
+        u32.ScreenToClient(target_hwnd, ctypes.byref(pt))
+        _post_mouse_click(target_hwnd, pt.x, pt.y, double=False)
+        time.sleep(0.05)
+        focus_window_control(target_hwnd, no_steal=no_steal)
+    else:
+        focus_window_control(target_hwnd, no_steal=no_steal)
 
     if clear:
         res = ctypes.c_size_t()
         u32.SendMessageTimeoutW(target_hwnd, EM_SETSEL, 0, -1, SMTO_ABORTIFHUNG, 1000, ctypes.byref(res))
-        u32.PostMessageW(target_hwnd, WM_KEYDOWN, VK_MAP["BACK"], 0)
-        u32.PostMessageW(target_hwnd, WM_KEYUP, VK_MAP["BACK"], 0xC0000001)
+        send_key(target_hwnd, "BACK", no_steal=no_steal)
         time.sleep(0.03)
 
     actual_mode = "settext" if mode == "settext" else "char"

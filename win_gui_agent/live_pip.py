@@ -3,6 +3,9 @@
 
 Displays a real-time floating preview of an application running inside an Isolated Desktop,
 background window, or remote Windows Sandbox without stealing keyboard focus (WS_EX_NOACTIVATE).
+When 'Controlar' is enabled, temporarily allows focus and forwards full mouse + keyboard input
+(typing, Backspace, Delete, Enter, Tab, arrows, Ctrl+A/C/V/X/Z, right-click, double-click, scroll)
+in strict FIFO order without logging keystrokes.
 """
 from __future__ import annotations
 
@@ -11,6 +14,7 @@ import ctypes
 import io
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -30,9 +34,60 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 
+_TK_MODIFIER_ONLY = {
+    "Shift_L",
+    "Shift_R",
+    "Control_L",
+    "Control_R",
+    "Alt_L",
+    "Alt_R",
+    "Meta_L",
+    "Meta_R",
+    "Super_L",
+    "Super_R",
+    "Win_L",
+    "Win_R",
+    "Caps_Lock",
+    "Num_Lock",
+    "Scroll_Lock",
+    "ISO_Level3_Shift",
+}
 
-def apply_no_activate_style(hwnd: int) -> bool:
-    """Apply WS_EX_NOACTIVATE to a Win32 HWND so the floating PiP never steals focus when clicked/shown."""
+_TK_SPECIAL_KEYS: dict[str, str] = {
+    "BackSpace": "BACK",
+    "Delete": "DELETE",
+    "Return": "ENTER",
+    "KP_Enter": "ENTER",
+    "Tab": "TAB",
+    "ISO_Left_Tab": "SHIFT+TAB",
+    "Escape": "ESC",
+    "Left": "LEFT",
+    "Right": "RIGHT",
+    "Up": "UP",
+    "Down": "DOWN",
+    "Home": "HOME",
+    "End": "END",
+    "Prior": "PGUP",
+    "Next": "PGDN",
+    "Insert": "INSERT",
+    "space": "SPACE",
+    "F1": "F1",
+    "F2": "F2",
+    "F3": "F3",
+    "F4": "F4",
+    "F5": "F5",
+    "F6": "F6",
+    "F7": "F7",
+    "F8": "F8",
+    "F9": "F9",
+    "F10": "F10",
+    "F11": "F11",
+    "F12": "F12",
+}
+
+
+def set_no_activate_style(hwnd: int, enabled: bool = True) -> bool:
+    """Toggle WS_EX_NOACTIVATE on a Win32 HWND (True = never steals focus; False = interactive keyboard control)."""
     if sys.platform != "win32" or not hwnd:
         return False
     try:
@@ -45,7 +100,8 @@ def apply_no_activate_style(hwnd: int) -> bool:
         set_wl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
         set_wl.restype = ctypes.c_ssize_t
         style = int(get_wl(int(hwnd), GWL_EXSTYLE))
-        set_wl(int(hwnd), GWL_EXSTYLE, style | WS_EX_NOACTIVATE)
+        new_style = (style | WS_EX_NOACTIVATE) if enabled else (style & ~WS_EX_NOACTIVATE)
+        set_wl(int(hwnd), GWL_EXSTYLE, new_style)
         u32.SetWindowPos(
             int(hwnd),
             0,
@@ -58,6 +114,59 @@ def apply_no_activate_style(hwnd: int) -> bool:
         return True
     except Exception:  # noqa: BLE001
         return False
+
+
+def apply_no_activate_style(hwnd: int) -> bool:
+    """Apply WS_EX_NOACTIVATE to a Win32 HWND so the floating PiP never steals focus when clicked/shown."""
+    return set_no_activate_style(hwnd, enabled=True)
+
+
+def map_tk_key_event(keysym: str, char: str, state: int = 0) -> tuple[str, str] | None:
+    """Translate a Tkinter <KeyPress> event into ('key', '<CHORD>') or ('char', '<ch>') or None."""
+    ks = (keysym or "").strip()
+    if not ks or ks in _TK_MODIFIER_ONLY:
+        return None
+
+    ctrl = bool(state & 0x0004)
+    shift = bool(state & 0x0001)
+    alt = bool(state & 0x20000) or bool(state & 0x0008)
+
+    # Ctrl+<key> / Alt+<key> shortcuts (e.g. CTRL+A, CTRL+C, CTRL+V, CTRL+Z, ALT+F4)
+    if ctrl and not alt:
+        if ks in _TK_SPECIAL_KEYS:
+            base = _TK_SPECIAL_KEYS[ks]
+            return ("key", f"CTRL+{base}" if "CTRL+" not in base else base)
+        if len(ks) == 1 and ks.isalnum():
+            mods = ["CTRL"]
+            if shift:
+                mods.append("SHIFT")
+            return ("key", "+".join([*mods, ks.upper()]))
+        # Windows Tk sends control code \x01..\x1a for Ctrl+A..Z even on non-ASCII layouts
+        if char and len(char) == 1 and 1 <= ord(char) <= 26:
+            letter = chr(ord("A") + ord(char) - 1)
+            return ("key", f"CTRL+SHIFT+{letter}" if shift else f"CTRL+{letter}")
+        return None
+
+    if alt and not ctrl:
+        if ks in _TK_SPECIAL_KEYS:
+            return ("key", f"ALT+{_TK_SPECIAL_KEYS[ks]}")
+        if len(ks) == 1 and ks.isalnum():
+            return ("key", f"ALT+{ks.upper()}")
+
+    # Navigation, editing & function keys (BackSpace, Delete, Enter, Tab, Arrows, Home/End, F1..F12)
+    if ks in _TK_SPECIAL_KEYS:
+        mapped = _TK_SPECIAL_KEYS[ks]
+        if mapped == "SPACE" and not shift and not alt:
+            return ("char", " ")
+        if shift and mapped in ("TAB", "LEFT", "RIGHT", "UP", "DOWN", "HOME", "END"):
+            return ("key", f"SHIFT+{mapped}")
+        return ("key", mapped)
+
+    # Normal printable character (letters, digits, symbols, accents like ç, ã, é, @, &)
+    if char and len(char) == 1 and ord(char) >= 32 and ord(char) != 127:
+        return ("char", char)
+
+    return None
 
 
 def build_viewer_urls(
@@ -184,7 +293,7 @@ def run_pip_window(
     pos_x = max(16, sw - width - 24)
     pos_y = max(16, sh - height - 64)
     root.geometry(f"{width}x{height}+{pos_x}+{pos_y}")
-    root.minsize(320, 220)
+    root.minsize(340, 230)
 
     state: dict[str, Any] = {
         "paused": False,
@@ -196,8 +305,34 @@ def run_pip_window(
         "status_text": "CONECTANDO...",
         "natural_size": (1, 1),
         "render_box": (0, 0, 1, 1),
+        "active_hwnd": None,
+        "outer_hwnd": 0,
     }
     lock = threading.Lock()
+    input_queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+    refresh_now = threading.Event()
+
+    # Dedicated serialized FIFO input worker so fast typing & Backspace always preserve exact order!
+    def _input_sender() -> None:
+        while not state["stopping"]:
+            item = input_queue.get()
+            if item is None:
+                break
+            path, body = item
+            try:
+                if path in ("/type", "/key") and state.get("active_hwnd") and "child_hwnd" not in body:
+                    body["child_hwnd"] = state["active_hwnd"]
+                resp = _http_post_json(f"{base}{path}", {"session": session, **body}, token=eff_token, timeout=5.0)
+                if path == "/click":
+                    det = resp.get("detail") if isinstance(resp, dict) else None
+                    if isinstance(det, dict) and det.get("target_hwnd"):
+                        state["active_hwnd"] = int(det["target_hwnd"])
+                refresh_now.set()
+            except Exception:  # noqa: BLE001
+                pass
+
+    sender_thread = threading.Thread(target=_input_sender, daemon=True, name="wga-pip-input")
+    sender_thread.start()
 
     # Compact dark toolbar
     bar = tk.Frame(root, bg="#111827", height=30)
@@ -224,11 +359,29 @@ def run_pip_window(
     def toggle_som() -> None:
         state["som"] = not state["som"]
         btn_som.configure(**_btn_style(active=state["som"]))
+        refresh_now.set()
 
     def toggle_remote() -> None:
         state["remote"] = not state["remote"]
-        btn_remote.configure(**_btn_style(active=state["remote"], warn=True))
-        canvas.configure(cursor="crosshair" if state["remote"] else "arrow")
+        btn_remote.configure(
+            text="Controlando" if state["remote"] else "Controlar",
+            **_btn_style(active=state["remote"], warn=True),
+        )
+        if state["remote"]:
+            if state["outer_hwnd"]:
+                set_no_activate_style(state["outer_hwnd"], enabled=False)
+            canvas.configure(cursor="crosshair", highlightthickness=2, highlightbackground="#f59e0b", highlightcolor="#f59e0b")
+            root.title(f"WinGuiAgent PiP — {session} [CONTROLE ATIVO: mouse + teclado]")
+            try:
+                root.focus_force()
+                canvas.focus_set()
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            if state["outer_hwnd"]:
+                set_no_activate_style(state["outer_hwnd"], enabled=True)
+            canvas.configure(cursor="arrow", highlightthickness=0)
+            root.title(f"WinGuiAgent PiP — {session}")
 
     def toggle_pause() -> None:
         state["paused"] = not state["paused"]
@@ -242,7 +395,7 @@ def run_pip_window(
     def open_web() -> None:
         webbrowser.open(urls["url"])
 
-    btn_opts = {"relief": tk.FLAT, "font": ("Segoe UI", 8), "padx": 6, "pady": 2, "bd": 0}
+    btn_opts = {"relief": tk.FLAT, "font": ("Segoe UI", 8), "padx": 6, "pady": 2, "bd": 0, "takefocus": 0}
     btn_web = tk.Button(bar, text="Web", command=open_web, **_btn_style(), **btn_opts)
     btn_web.pack(side=tk.RIGHT, padx=(2, 6), pady=4)
     btn_pause = tk.Button(bar, text="Pausar", command=toggle_pause, **_btn_style(), **btn_opts)
@@ -254,35 +407,103 @@ def run_pip_window(
     btn_remote = tk.Button(bar, text="Controlar", command=toggle_remote, **_btn_style(), **btn_opts)
     btn_remote.pack(side=tk.RIGHT, padx=2, pady=4)
 
-    canvas = tk.Canvas(root, bg="#020617", highlightthickness=0)
+    canvas = tk.Canvas(root, bg="#020617", highlightthickness=0, takefocus=1)
     canvas.pack(fill=tk.BOTH, expand=True)
     tk_photo_ref: list[Any] = [None]
 
-    def on_canvas_click(event: Any) -> None:
-        if not state["remote"]:
-            return
+    def _canvas_to_app_xy(ex: int, ey: int) -> tuple[int, int] | None:
         ox, oy, rw, rh = state["render_box"]
         nw, nh = state["natural_size"]
         if rw <= 0 or rh <= 0 or nw <= 0 or nh <= 0:
-            return
-        if not (ox <= event.x <= ox + rw and oy <= event.y <= oy + rh):
-            return
-        rx = int(round(((event.x - ox) / rw) * nw))
-        ry = int(round(((event.y - oy) / rh) * nh))
+            return None
+        if not (ox <= ex <= ox + rw and oy <= ey <= oy + rh):
+            return None
+        rx = int(round(((ex - ox) / rw) * nw))
+        ry = int(round(((ey - oy) / rh) * nh))
+        return rx, ry
 
-        def _send_click() -> None:
-            try:
-                _http_post_json(
-                    f"{base}/click",
-                    {"session": session, "x": rx, "y": ry, "capture": False, "wait_after": 0.2},
-                    token=eff_token,
+    def on_left_click(event: Any) -> None:
+        if not state["remote"]:
+            return
+        canvas.focus_set()
+        pt = _canvas_to_app_xy(event.x, event.y)
+        if pt is None:
+            return
+        input_queue.put(("/click", {"x": pt[0], "y": pt[1], "capture": False, "wait_after": 0.05, "self_heal": False}))
+
+    def on_double_click(event: Any) -> None:
+        if not state["remote"]:
+            return
+        canvas.focus_set()
+        pt = _canvas_to_app_xy(event.x, event.y)
+        if pt is None:
+            return
+        input_queue.put(("/click", {"x": pt[0], "y": pt[1], "double": True, "capture": False, "wait_after": 0.05, "self_heal": False}))
+
+    def on_right_click(event: Any) -> None:
+        if not state["remote"]:
+            return
+        canvas.focus_set()
+        pt = _canvas_to_app_xy(event.x, event.y)
+        if pt is None:
+            return
+        input_queue.put(("/click", {"x": pt[0], "y": pt[1], "right": True, "capture": False, "wait_after": 0.05, "self_heal": False}))
+
+    def on_wheel(event: Any) -> None:
+        if not state["remote"]:
+            return
+        pt = _canvas_to_app_xy(event.x, event.y)
+        delta = int(round(event.delta / 120.0)) or (1 if event.delta > 0 else -1)
+        body: dict[str, Any] = {"delta": delta, "capture": False, "wait_after": 0.05}
+        if pt is not None:
+            body["x"], body["y"] = pt[0], pt[1]
+        input_queue.put(("/scroll", body))
+
+    def on_key_press(event: Any) -> str | None:
+        if not state["remote"]:
+            return None
+        mapped = map_tk_key_event(event.keysym, event.char, int(event.state or 0))
+        if mapped is None:
+            return None
+        kind, val = mapped
+        if kind == "char":
+            input_queue.put(
+                (
+                    "/type",
+                    {
+                        "text": val,
+                        "clear": False,
+                        "mode": "char",
+                        "click_first": False,
+                        "use_last_target": True,
+                        "secret": True,
+                        "silent": True,
+                        "capture": False,
+                        "wait_after": 0.0,
+                    },
                 )
-            except Exception:  # noqa: BLE001
-                pass
+            )
+        else:
+            input_queue.put(
+                (
+                    "/key",
+                    {
+                        "key": val,
+                        "use_last_target": True,
+                        "silent": True,
+                        "capture": False,
+                        "wait_after": 0.0,
+                    },
+                )
+            )
+        # Prevent Tab / Alt from moving Tkinter's own focus off the canvas
+        return "break"
 
-        threading.Thread(target=_send_click, daemon=True).start()
-
-    canvas.bind("<Button-1>", on_canvas_click)
+    canvas.bind("<Button-1>", on_left_click)
+    canvas.bind("<Double-Button-1>", on_double_click)
+    canvas.bind("<Button-3>", on_right_click)
+    canvas.bind("<MouseWheel>", on_wheel)
+    root.bind("<KeyPress>", on_key_press)
 
     def _fetcher() -> None:
         sess_q = urllib.parse.quote(session, safe="")
@@ -316,7 +537,8 @@ def run_pip_window(
                             if h.get("remote_url")
                             else ("VIRTUAL" if h.get("isolated_desktop") else "BG")
                         )
-                        txt = f"{mode_tag} · PID {pid}" if pid else f"{mode_tag} · AGUARDANDO"
+                        ctrl_tag = " · CONTROLE" if state["remote"] else ""
+                        txt = f"{mode_tag} · PID {pid}{ctrl_tag}" if pid else f"{mode_tag} · AGUARDANDO{ctrl_tag}"
                         with lock:
                             state["status_text"] = txt
                     except Exception:  # noqa: BLE001
@@ -324,7 +546,8 @@ def run_pip_window(
 
             rem = interval_s - (time.monotonic() - t0)
             if rem > 0:
-                time.sleep(min(rem, 0.25))
+                refresh_now.wait(timeout=min(rem, 0.25))
+                refresh_now.clear()
 
     worker = threading.Thread(target=_fetcher, daemon=True, name="wga-pip-fetcher")
     worker.start()
@@ -352,24 +575,28 @@ def run_pip_window(
             state["render_box"] = (ox, oy, rw, rh)
             canvas.delete("all")
             canvas.create_image(ox, oy, anchor=tk.NW, image=photo)
-        root.after(max(60, int(interval_s * 1000)), _ui_tick)
+        root.after(max(50, int(interval_s * 1000)), _ui_tick)
 
     def _on_close() -> None:
         state["stopping"] = True
+        refresh_now.set()
+        input_queue.put(None)
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", _on_close)
     root.update_idletasks()
     try:
-        # Apply WS_EX_NOACTIVATE to the outer Win32 frame HWND so it never steals focus
         hwnd = int(ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id())
+        state["outer_hwnd"] = hwnd
         apply_no_activate_style(hwnd)
     except Exception:  # noqa: BLE001
         pass
 
-    root.after(120, _ui_tick)
+    root.after(100, _ui_tick)
     root.mainloop()
     state["stopping"] = True
+    refresh_now.set()
+    input_queue.put(None)
     return 0
 
 

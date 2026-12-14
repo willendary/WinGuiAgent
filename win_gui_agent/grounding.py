@@ -698,6 +698,7 @@ def type_into_grounded_element(
     mode: str = "auto",
     press_enter: bool = False,
     no_steal: bool = False,
+    click_first: bool = True,
 ) -> dict[str, Any]:
     """Type into a grounded element (ref/name/aid/child_idx) or relative (x, y) point."""
     uia_node = None
@@ -720,6 +721,7 @@ def type_into_grounded_element(
             uia_node=uia_node,
             screen_xy=[sx, sy],
             no_steal=no_steal,
+            click_first=click_first,
         )
         res["resolved_by"] = how
         res["ref"] = el.get("ref")
@@ -735,6 +737,7 @@ def type_into_grounded_element(
             press_enter=press_enter,
             screen_xy=[sx, sy],
             no_steal=no_steal,
+            click_first=click_first,
         )
         res["resolved_by"] = f"point:({x},{y})"
         return res
@@ -747,6 +750,7 @@ def type_into_grounded_element(
         mode=mode,
         press_enter=press_enter,
         no_steal=no_steal,
+        click_first=click_first,
     )
     res["resolved_by"] = "window"
     return res

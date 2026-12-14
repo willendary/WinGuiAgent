@@ -40,7 +40,8 @@ LIVE_HTML = """<!doctype html>
   body.compact aside { display: none; }
   body.compact header { padding: 4px 8px; gap: 5px; }
   @media (max-width: 780px) { main { grid-template-columns: 1fr; grid-template-rows: 1fr 190px; } }
-  .stage { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 8px; overflow: hidden; background: #020617; position: relative; gap: 6px; }
+  .stage { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 8px; overflow: hidden; background: #020617; position: relative; gap: 6px; outline: none; }
+  .stage.remote-on img { border-color: var(--warn); box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35); }
   .stage img { max-width: 100%; max-height: calc(100% - 34px); object-fit: contain; border-radius: 6px; border: 1px solid var(--border); background: #0f172a; cursor: crosshair; }
   .remote-bar { display: none; gap: 6px; align-items: center; width: 100%; max-width: 680px; }
   .remote-bar.show { display: flex; }
@@ -74,11 +75,14 @@ LIVE_HTML = """<!doctype html>
   <button id="btnPause">Pausar</button>
 </header>
 <main>
-  <div class="stage">
+  <div id="stage" class="stage" tabindex="0">
     <img id="screen" alt="Tela do aplicativo em teste" src="/live.jpg?max_w=1080&som=0&session=default" />
     <div id="remoteBar" class="remote-bar">
-      <input id="remoteText" type="text" placeholder="Enviar texto ou tecla (ex: Ola mundo)" />
-      <button id="btnSendText">Digitar</button>
+      <input id="remoteText" type="text" placeholder="Digite direto na tela acima ou envie texto em lote aqui" />
+      <label style="font-size:11px;display:flex;align-items:center;gap:3px;color:var(--muted);white-space:nowrap" title="Envia com secret=true (mascarado nos logs/replay)"><input id="chkSecret" type="checkbox" /> Senha</label>
+      <button id="btnSendText">Enviar</button>
+      <button id="btnSendBack" title="Backspace">⌫</button>
+      <button id="btnSendTab">TAB</button>
       <button id="btnSendEnter">ENTER</button>
       <button id="btnSendEsc">ESC</button>
       <button id="btnApproveBase" title="Salvar captura atual como baseline">Aprovar Baseline</button>
@@ -100,7 +104,25 @@ let compactMode = urlParams.get('compact') === '1';
 let streamFps = Math.max(1, Math.min(12, Number(urlParams.get('fps') || '4') || 4));
 let currentSession = urlParams.get('session') || 'default';
 
+const stage = document.getElementById('stage');
 const img = document.getElementById('screen');
+const chkSecret = document.getElementById('chkSecret');
+let activeTargetHwnd = null;
+let inputChain = Promise.resolve();
+function enqueueRemote(path, body) {
+  inputChain = inputChain.then(async () => {
+    const payload = { ...body };
+    if ((path === '/type' || path === '/key') && activeTargetHwnd && !payload.child_hwnd) {
+      payload.child_hwnd = activeTargetHwnd;
+    }
+    const res = await postApi(path, payload);
+    if (path === '/click' && res && res.detail && res.detail.target_hwnd) {
+      activeTargetHwnd = res.detail.target_hwnd;
+    }
+    if (!streamMode) refreshFrame();
+  }).catch(() => {});
+  return inputChain;
+}
 const badge = document.getElementById('badge');
 const virtualPill = document.getElementById('virtualPill');
 const perfPill = document.getElementById('perfPill');
@@ -155,7 +177,10 @@ btnRemote.onclick = () => {
   remoteControl = !remoteControl;
   btnRemote.classList.toggle('warn', remoteControl);
   remoteBar.classList.toggle('show', remoteControl);
+  stage.classList.toggle('remote-on', remoteControl);
+  if (remoteControl) stage.focus();
 };
+chkSecret.onchange = () => { remoteText.type = chkSecret.checked ? 'password' : 'text'; };
 
 const qsToken = urlParams.get('token') || '';
 if (qsToken) sessionStorage.setItem('wga_auth_token', qsToken);
@@ -194,23 +219,81 @@ img.addEventListener('mousemove', (e) => {
   if (p) coords.textContent = `x: ${p.x}, y: ${p.y}`;
 });
 
-img.addEventListener('click', async (e) => {
+img.addEventListener('click', (e) => {
   if (!remoteControl || !liveMode) return;
+  stage.focus();
   const p = getImageXY(e);
   if (!p) return;
-  await postApi('/click', { x: p.x, y: p.y, capture: false, wait_after: 0.25 });
-  refreshFrame();
-  refreshEvents();
+  enqueueRemote('/click', { x: p.x, y: p.y, capture: false, wait_after: 0.05, self_heal: false });
 });
 
-document.getElementById('btnSendText').onclick = async () => {
-  if (!remoteText.value) return;
-  await postApi('/type', { text: remoteText.value, clear: false, capture: false, wait_after: 0.2 });
-  remoteText.value = '';
-  refreshFrame();
+img.addEventListener('dblclick', (e) => {
+  if (!remoteControl || !liveMode) return;
+  stage.focus();
+  const p = getImageXY(e);
+  if (!p) return;
+  enqueueRemote('/click', { x: p.x, y: p.y, double: true, capture: false, wait_after: 0.05, self_heal: false });
+});
+
+img.addEventListener('contextmenu', (e) => {
+  if (!remoteControl || !liveMode) return;
+  e.preventDefault();
+  stage.focus();
+  const p = getImageXY(e);
+  if (!p) return;
+  enqueueRemote('/click', { x: p.x, y: p.y, right: true, capture: false, wait_after: 0.05, self_heal: false });
+});
+
+img.addEventListener('wheel', (e) => {
+  if (!remoteControl || !liveMode) return;
+  e.preventDefault();
+  const p = getImageXY(e);
+  const delta = e.deltaY < 0 ? 3 : -3;
+  enqueueRemote('/scroll', { delta, ...(p ? { x: p.x, y: p.y } : {}), capture: false, wait_after: 0.05 });
+}, { passive: false });
+
+const WEB_KEY_MAP = {
+  Backspace: 'BACK', Delete: 'DELETE', Enter: 'ENTER', Tab: 'TAB', Escape: 'ESC',
+  ArrowLeft: 'LEFT', ArrowRight: 'RIGHT', ArrowUp: 'UP', ArrowDown: 'DOWN',
+  Home: 'HOME', End: 'END', PageUp: 'PGUP', PageDown: 'PGDN', Insert: 'INSERT',
+  F1: 'F1', F2: 'F2', F3: 'F3', F4: 'F4', F5: 'F5', F6: 'F6',
+  F7: 'F7', F8: 'F8', F9: 'F9', F10: 'F10', F11: 'F11', F12: 'F12',
 };
-document.getElementById('btnSendEnter').onclick = async () => { await postApi('/key', { key: 'ENTER', capture: false, wait_after: 0.2 }); refreshFrame(); };
-document.getElementById('btnSendEsc').onclick = async () => { await postApi('/key', { key: 'ESC', capture: false, wait_after: 0.2 }); refreshFrame(); };
+
+stage.addEventListener('keydown', (e) => {
+  if (!remoteControl || !liveMode) return;
+  if (document.activeElement === remoteText) return;
+  const k = e.key;
+  if (k === 'Shift' || k === 'Control' || k === 'Alt' || k === 'Meta') return;
+  e.preventDefault();
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    const up = WEB_KEY_MAP[k] || (k.length === 1 ? k.toUpperCase() : '');
+    if (up) enqueueRemote('/key', { key: (e.shiftKey ? 'CTRL+SHIFT+' : 'CTRL+') + up, use_last_target: true, silent: true, capture: false, wait_after: 0 });
+    return;
+  }
+  if (WEB_KEY_MAP[k]) {
+    let chord = WEB_KEY_MAP[k];
+    if (e.shiftKey && ['TAB','LEFT','RIGHT','UP','DOWN','HOME','END'].includes(chord)) chord = 'SHIFT+' + chord;
+    if (e.altKey) chord = 'ALT+' + chord;
+    enqueueRemote('/key', { key: chord, use_last_target: true, silent: true, capture: false, wait_after: 0 });
+    return;
+  }
+  if (k.length === 1 && !e.altKey) {
+    enqueueRemote('/type', { text: k, clear: false, mode: 'char', click_first: false, use_last_target: true, secret: true, silent: true, capture: false, wait_after: 0 });
+  }
+});
+
+document.getElementById('btnSendText').onclick = () => {
+  if (!remoteText.value) return;
+  const txt = remoteText.value;
+  const isSec = !!chkSecret.checked;
+  remoteText.value = '';
+  enqueueRemote('/type', { text: txt, clear: false, mode: 'char', click_first: false, use_last_target: true, secret: isSec, silent: isSec, capture: false, wait_after: 0.05 });
+};
+document.getElementById('btnSendBack').onclick = () => enqueueRemote('/key', { key: 'BACK', use_last_target: true, silent: true, capture: false, wait_after: 0.05 });
+document.getElementById('btnSendTab').onclick = () => enqueueRemote('/key', { key: 'TAB', use_last_target: true, silent: true, capture: false, wait_after: 0.05 });
+document.getElementById('btnSendEnter').onclick = () => enqueueRemote('/key', { key: 'ENTER', use_last_target: true, capture: false, wait_after: 0.1 });
+document.getElementById('btnSendEsc').onclick = () => enqueueRemote('/key', { key: 'ESC', use_last_target: true, capture: false, wait_after: 0.1 });
 document.getElementById('btnApproveBase').onclick = async () => {
   const dest = prompt('Caminho da imagem baseline para aprovar/atualizar:');
   if (!dest) return;
