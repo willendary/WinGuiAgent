@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pathlib
 import sys
 import urllib.error
 import urllib.parse
@@ -1240,7 +1241,7 @@ def main(argv: list[str] | None = None) -> int:
             res = _post(args.port, "/export-scenario", {"session": sess, "name": args.name, "out_path": args.out})
         elif args.cmd == "batch":
             if args.steps_file:
-                raw_b = json.loads(pathlib.Path(args.steps_file).read_text(encoding="utf-8"))
+                raw_b = json.loads(pathlib.Path(args.steps_file).read_text(encoding="utf-8-sig"))
                 steps_list = raw_b["steps"] if isinstance(raw_b, dict) and "steps" in raw_b else raw_b
             elif args.steps_json:
                 steps_list = json.loads(args.steps_json)
