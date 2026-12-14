@@ -2,6 +2,7 @@
 """Optional Firebird/Sky disposable DB copy + isolated HKCU Registry sandbox plugin."""
 from __future__ import annotations
 
+import os
 import pathlib
 import shutil
 import subprocess
@@ -177,21 +178,21 @@ class FirebirdSkySandbox(SandboxProvider):
         try:
             cmd = [
                 str(self.cfg.isql_path),
-                "-user",
-                self.cfg.fb_user,
-                "-password",
-                self.cfg.fb_password,
                 "-q",
                 "-i",
                 str(q_file),
                 f"localhost/{self.cfg.fb_port}:{self.tmp_main_fdb}",
             ]
+            sub_env = os.environ.copy()
+            sub_env["ISC_USER"] = str(self.cfg.fb_user)
+            sub_env["ISC_PASSWORD"] = str(self.cfg.fb_password)
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
                 encoding="latin-1",
                 errors="replace",
+                env=sub_env,
                 timeout=timeout_s,
             )
             return {

@@ -23,7 +23,7 @@ import uiautomation as auto
 
 from win_gui_agent.assertions import evaluate_assertion
 from win_gui_agent.audits import run_a11y_audit, run_responsive_audit
-from win_gui_agent.config import AppProfile
+from win_gui_agent.config import AppProfile, WinGuiSettings
 from win_gui_agent.crash import detect_crashes_in_windows, inspect_crashes, inspect_madexcept
 from win_gui_agent.desktop import IsolatedDesktop, WindowsJobObject, get_current_desktop_name
 from win_gui_agent.diagnostics import PerfTracker, check_uipi_mismatch
@@ -33,6 +33,7 @@ from win_gui_agent.errors import (
     SessionLimitError,
     SessionNotFoundError,
 )
+from win_gui_agent.security import SecurityPolicy, redact_command, redact_password_regions
 from win_gui_agent.grounding import (
     click_grounded_element,
     click_grounded_self_healing,
@@ -147,9 +148,10 @@ class _UiWorkerThread(threading.Thread):
 class GuiSessionController:
     """Owns the current target process (launched or attached), sandbox, element cache, and visual artifacts."""
 
-    def __init__(self, out_dir: str | pathlib.Path) -> None:
+    def __init__(self, out_dir: str | pathlib.Path, policy: SecurityPolicy | None = None) -> None:
         self.out_dir = pathlib.Path(out_dir).resolve()
         self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.policy: SecurityPolicy = policy or SecurityPolicy()
         self.worker = _UiWorkerThread()
         self.sandbox: SandboxProvider | None = None
         self.isolated_desktop: IsolatedDesktop | None = None
@@ -243,6 +245,10 @@ class GuiSessionController:
             return set()
         return get_process_tree_pids(self.root_pid)
 
+    def _check_policy(self, action: str, payload: dict[str, Any] | None = None) -> None:
+        sb_active = self.sandbox is not None and getattr(self.sandbox, "kind", "none") != "none"
+        self.policy.check_action(action, payload, sandbox_active=sb_active, attached=self.attached)
+
     def _require_pids(self) -> set[int]:
         if self.root_pid is None:
             raise ProcessNotRunningError(
@@ -333,6 +339,7 @@ class GuiSessionController:
             "ok": True,
             "active_pid": active,
             "mode": "attached" if self.attached else ("launched" if active else "idle"),
+            "security_mode": str(self.policy.mode),
             "input_mode": self.profile.input_mode,
             "auto_wait_s": self.profile.auto_wait_s,
             "sandbox": self.sandbox.kind if self.sandbox else "none",
@@ -357,6 +364,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("start", payload)
+
         def _do() -> dict[str, Any]:
             if self.root_pid is not None or self.sandbox is not None:
                 self._cleanup_sync()
@@ -503,7 +512,7 @@ class GuiSessionController:
                 "started": True,
                 "pid": self.root_pid,
                 "exe": exe_str,
-                "cmd": cmd,
+                "cmd": redact_command(cmd),
                 "desktop": desktop_info or {"name": get_current_desktop_name()},
                 "uipi": self.uipi_info,
                 "perf": perf_sample,
@@ -620,6 +629,11 @@ class GuiSessionController:
                     allow_screen_fallback=allow_screen_fallback,
                     prefer_gpu=prefer_gpu,
                 )
+                if self.policy.redact_passwords_in_images and img is not None:
+                    redacted = redact_password_regions(img, elements)
+                    if redacted is not img:
+                        img = redacted
+                        img.save(shot)
                 entry["screenshot"] = str(shot)
                 entry["capture_ok"] = ok
                 entry["print_window_ok"] = ok  # backward compat
@@ -749,6 +763,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def click(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("click", payload)
+
         def _do() -> dict[str, Any]:
             mode = str(payload.get("input_mode") or self.profile.input_mode or "auto")
             double = bool(payload.get("double", False))
@@ -885,6 +901,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def hover(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("hover", payload)
+
         def _do() -> dict[str, Any]:
             w = self._select_target_window(payload)
             mode = str(payload.get("input_mode") or self.profile.input_mode or "background")
@@ -917,6 +935,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def drag(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("drag", payload)
+
         def _do() -> dict[str, Any]:
             w = self._select_target_window(payload)
             mode = str(payload.get("input_mode") or self.profile.input_mode or "background")
@@ -962,6 +982,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def scroll(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("scroll", payload)
+
         def _do() -> dict[str, Any]:
             w = self._select_target_window(payload)
             mode = str(payload.get("input_mode") or self.profile.input_mode or "background")
@@ -992,6 +1014,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def type_text(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("type", payload)
+
         def _do() -> dict[str, Any]:
             text = str(payload.get("text", ""))
             secret = bool(payload.get("secret", False))
@@ -1059,6 +1083,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def key(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("key", payload)
+
         def _do() -> dict[str, Any]:
             w = self._select_target_window(payload)
             mode = str(payload.get("input_mode") or self.profile.input_mode or "background")
@@ -1088,6 +1114,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def menu(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("menu", payload)
+
         def _do() -> dict[str, Any]:
             w = self._select_target_window(payload)
             pids = self._require_pids()
@@ -1118,6 +1146,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def window(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("window", payload)
+
         def _do() -> dict[str, Any]:
             w = self._select_target_window(payload)
             act = str(payload.get("window_action") or payload.get("op") or payload.get("action") or "focus")
@@ -1278,6 +1308,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def select_option(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("select", payload)
+
         def _do() -> dict[str, Any]:
             option = str(payload.get("option", "")).strip()
             if not option:
@@ -1297,6 +1329,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def set_checkbox(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("checkbox", payload)
+
         def _do() -> dict[str, Any]:
             checked = bool(payload.get("checked", True))
             w, el, how, waited_s = self._resolve_window_and_element(
@@ -1333,6 +1367,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def file_dialog(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("file_dialog", payload)
+
         def _do() -> dict[str, Any]:
             fp = str(payload.get("file_path") or payload.get("path") or "").strip()
             if not fp:
@@ -1345,17 +1381,29 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def clipboard(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("clipboard", payload)
+
         def _do() -> dict[str, Any]:
             act = str(payload.get("clipboard_action") or payload.get("op") or payload.get("action") or ("set" if "text" in payload and payload["text"] is not None else "get")).lower()
+            secret = bool(payload.get("secret", False))
             if act == "set":
-                return clipboard_set(str(payload.get("text", "")))
-            return {"text": clipboard_get()}
+                text = str(payload.get("text", ""))
+                res = clipboard_set(text)
+                self._record_event("clipboard:set", f"Clipboard definido ({'***' if secret else f'{len(text)} chars'})")
+                if secret:
+                    res = {**res, "text_preview": "***"}
+                return res
+            val = clipboard_get()
+            self._record_event("clipboard:get", f"Clipboard lido ({'***' if secret else f'{len(val)} chars'})")
+            return {"text": "***" if secret else val, "length": len(val)}
 
         return self.worker.submit(_do)
 
     def export_scenario(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("export_scenario", payload)
         name = str(payload.get("name") or f"recorded_{time.strftime('%Y%m%d_%H%M%S')}")
-        out_path = payload.get("out_path") or (self.out_dir / f"{name}.json")
+        raw_out = payload.get("out_path") or (self.out_dir / f"{name}.json")
+        out_path = self.policy.validate_write_path(raw_out, default_root=self.out_dir)
         return export_recorded_scenario(
             name=name,
             recorded_steps=self.recorded_steps,
@@ -1364,6 +1412,8 @@ class GuiSessionController:
         )
 
     def responsive_audit(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("responsive_audit", payload)
+
         def _do() -> dict[str, Any]:
             w = self._select_target_window(payload)
             res = run_responsive_audit(
@@ -1384,6 +1434,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def a11y_audit(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("a11y_audit", payload)
+
         def _do() -> dict[str, Any]:
             w = self._select_target_window(payload)
             res = run_a11y_audit(
@@ -1411,12 +1463,13 @@ class GuiSessionController:
 
     def approve_baseline(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Approve/update a visual baseline PNG from a captured screenshot or live window capture."""
+        self._check_policy("approve_baseline", payload)
 
         def _do() -> dict[str, Any]:
             baseline = payload.get("baseline")
             if not baseline:
-                raise ValueError("Parametro 'baseline' e obrigatorio.")
-            dst = pathlib.Path(str(baseline)).resolve()
+                raise InvalidArgumentError("Parametro 'baseline' e obrigatorio.")
+            dst = self.policy.validate_write_path(str(baseline), default_root=self.out_dir)
             dst.parent.mkdir(parents=True, exist_ok=True)
             if payload.get("current"):
                 src = pathlib.Path(str(payload["current"])).resolve()
@@ -1533,6 +1586,8 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
     def assert_state(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("assert", payload)
+
         def _do() -> dict[str, Any]:
             res = evaluate_assertion(self, payload)
             det = res.get("details") or {}
@@ -1554,6 +1609,7 @@ class GuiSessionController:
         return self.worker.submit(lambda: inspect_madexcept(self._require_pids(), self.out_dir))
 
     def query(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._check_policy("query", payload)
         if not self.sandbox:
             raise RuntimeError("Nenhuma sandbox ativa.")
         sql = str(payload.get("sql", "")).strip()
@@ -1649,6 +1705,7 @@ class GuiSessionController:
 
     def stop(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = payload or {}
+        self._check_policy("stop", payload)
 
         def _do() -> dict[str, Any]:
             self._record_event("stop", "Sessao encerrada e recursos limpos")
@@ -1687,12 +1744,20 @@ class GuiSessionController:
 class SessionManager:
     """Manages multiple concurrent named GUI sessions (default='default') inside one daemon or MCP server."""
 
-    def __init__(self, base_out_dir: str | pathlib.Path, max_sessions: int = 16) -> None:
+    def __init__(
+        self,
+        base_out_dir: str | pathlib.Path,
+        max_sessions: int = 16,
+        policy: SecurityPolicy | None = None,
+    ) -> None:
         self.base_out_dir = pathlib.Path(base_out_dir).resolve()
         self.base_out_dir.mkdir(parents=True, exist_ok=True)
         self.max_sessions = max(1, int(max_sessions))
+        self.policy: SecurityPolicy = policy or SecurityPolicy()
         self._lock = threading.Lock()
-        self.sessions: dict[str, GuiSessionController] = {"default": GuiSessionController(self.base_out_dir)}
+        self.sessions: dict[str, GuiSessionController] = {
+            "default": GuiSessionController(self.base_out_dir, policy=self.policy)
+        }
 
     def has(self, name: str | None) -> bool:
         key = (name or "default").strip() or "default"
@@ -1715,7 +1780,7 @@ class SessionManager:
             if safe != key:
                 safe = f"{safe}_{hashlib.sha1(key.encode('utf-8')).hexdigest()[:6]}"
             sub = self.base_out_dir / f"session_{safe}"
-            self.sessions[key] = GuiSessionController(sub)
+            self.sessions[key] = GuiSessionController(sub, policy=self.policy)
             return self.sessions[key]
 
     def close_session(self, name: str, kill_attached: bool = False) -> dict[str, Any]:
@@ -1771,6 +1836,7 @@ class SessionManager:
 
     def prune(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = payload or {}
+        self.policy.check_action("prune", payload)
         with self._lock:
             active_dirs = {
                 str(c.sandbox.tmp_dir)

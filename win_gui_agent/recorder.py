@@ -40,6 +40,24 @@ class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("flags", wt.DWORD),
+        ("hwndActive", wt.HWND),
+        ("hwndFocus", wt.HWND),
+        ("hwndCapture", wt.HWND),
+        ("hwndMenuOwner", wt.HWND),
+        ("hwndMoveSize", wt.HWND),
+        ("hwndCaret", wt.HWND),
+        ("rcCaret", _RECT),
+    ]
+
+
 u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 u32.GetAsyncKeyState.restype = ctypes.c_short
 u32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
@@ -48,8 +66,40 @@ u32.GetForegroundWindow.argtypes = []
 u32.GetForegroundWindow.restype = wt.HWND
 u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 u32.GetWindowThreadProcessId.restype = wt.DWORD
-u32.GetFocus.argtypes = []
-u32.GetFocus.restype = wt.HWND
+u32.GetGUIThreadInfo.argtypes = [wt.DWORD, ctypes.POINTER(_GUITHREADINFO)]
+u32.GetGUIThreadInfo.restype = wt.BOOL
+
+
+def get_foreground_focused_hwnd(fg_hwnd: int | None = None) -> int:
+    """Resolve the focused child HWND of the active foreground thread cross-process via GetGUIThreadInfo."""
+    target = int(fg_hwnd) if fg_hwnd else int(u32.GetForegroundWindow() or 0)
+    if not target:
+        return 0
+    pid_out = wt.DWORD(0)
+    tid = int(u32.GetWindowThreadProcessId(target, ctypes.byref(pid_out)) or 0)
+    if not tid:
+        return 0
+    info = _GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(_GUITHREADINFO)
+    if u32.GetGUIThreadInfo(tid, ctypes.byref(info)):
+        return int(info.hwndFocus or 0)
+    return 0
+
+
+def is_focused_password_control(fg_hwnd: int | None = None) -> bool:
+    """Detect whether the currently focused control (even via TAB across processes) is a password field."""
+    focused = get_foreground_focused_hwnd(fg_hwnd)
+    if focused and is_password_control(focused):
+        return True
+    try:
+        import uiautomation as auto
+
+        ctrl = auto.GetFocusedControl()
+        if ctrl is not None and bool(getattr(ctrl, "IsPassword", False)):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
 
 _SPECIAL_VKS: dict[int, str] = {
     VK_RETURN: "ENTER",
@@ -282,8 +332,7 @@ def record_human_session(
 
                 ch = _vk_to_char(vk, shift_down)
                 if ch is not None:
-                    focused = int(u32.GetFocus() or 0)
-                    if focused and is_password_control(focused):
+                    if is_focused_password_control(fg):
                         typed_is_secret = True
                     typed_buf.append(ch)
             time.sleep(poll_s)

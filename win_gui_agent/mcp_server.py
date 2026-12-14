@@ -20,6 +20,7 @@ from win_gui_agent.config import WinGuiSettings
 from win_gui_agent.daemon import SessionManager
 from win_gui_agent.errors import InvalidArgumentError, serialize_error
 from win_gui_agent.logging_config import get_logger, log_context
+from win_gui_agent.security import SecurityPolicy
 
 _log = get_logger("mcp_server")
 from win_gui_agent.vision import resize_for_ai_tokens
@@ -651,9 +652,25 @@ def default_mcp_out_dir() -> pathlib.Path:
 class McpServer:
     """JSON-RPC 2.0 multi-session MCP server backed by SessionManager."""
 
-    def __init__(self, out_dir: str | pathlib.Path | None = None) -> None:
+    def __init__(
+        self,
+        out_dir: str | pathlib.Path | None = None,
+        policy: SecurityPolicy | None = None,
+    ) -> None:
+        settings = WinGuiSettings.load()
         resolved = pathlib.Path(out_dir).resolve() if out_dir else default_mcp_out_dir()
-        self.manager = SessionManager(base_out_dir=resolved)
+        eff_policy = policy or SecurityPolicy.from_mode(
+            settings.security_mode,
+            allowed_write_roots=settings.allowed_write_roots,
+            allowed_executables=settings.allowed_executables,
+            redact_passwords_in_images=settings.redact_passwords_in_images,
+        )
+        self.policy = eff_policy
+        self.manager = SessionManager(
+            base_out_dir=resolved,
+            max_sessions=settings.max_sessions,
+            policy=eff_policy,
+        )
         self.controller = self.manager.get("default")  # backward-compatible attribute
 
     def _extract_preview_image(self, res: dict[str, Any]) -> pathlib.Path | None:
@@ -709,6 +726,7 @@ class McpServer:
         elif name == "gui_prune":
             res = self.manager.prune(args)
         elif name == "gui_compare_builds":
+            self.policy.check_action("compare_builds", args)
             res = compare_builds(
                 old_exe=str(args["old_exe"]),
                 new_exe=str(args["new_exe"]),
