@@ -16,8 +16,12 @@ from PIL import Image
 
 from win_gui_agent import __version__
 from win_gui_agent.compare_builds import compare_builds
+from win_gui_agent.config import WinGuiSettings
 from win_gui_agent.daemon import SessionManager
 from win_gui_agent.errors import InvalidArgumentError, serialize_error
+from win_gui_agent.logging_config import get_logger, log_context
+
+_log = get_logger("mcp_server")
 from win_gui_agent.vision import resize_for_ai_tokens
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -634,12 +638,11 @@ TOOLS: list[dict[str, Any]] = [
 
 
 def default_mcp_out_dir() -> pathlib.Path:
-    env_dir = os.environ.get("WINGUI_OUT_DIR", "").strip()
-    if env_dir:
-        return pathlib.Path(env_dir).resolve()
+    settings = WinGuiSettings.load()
+    if settings.out_dir:
+        return pathlib.Path(settings.out_dir).resolve()
     return (
-        pathlib.Path(tempfile.gettempdir())
-        / "win_gui_agent"
+        pathlib.Path(settings.temp_root)
         / "mcp_sessions"
         / time.strftime("%Y%m%d_%H%M%S")
     ).resolve()

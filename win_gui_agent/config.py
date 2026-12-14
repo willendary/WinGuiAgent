@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 import pathlib
+import tempfile
+import tomllib
 from typing import Any
 
 
@@ -165,3 +168,135 @@ class AppProfile:
     def from_json(cls, path: str | pathlib.Path) -> "AppProfile":
         data: dict[str, Any] = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
         return cls.from_dict(data)
+
+
+def _parse_bool_env(val: str | None, default: bool) -> bool:
+    if val is None or not val.strip():
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+@dataclass
+class WinGuiSettings:
+    """Centralized platform settings with clear precedence: CLI > env WINGUI_* > config file > defaults."""
+
+    host: str = "127.0.0.1"
+    port: int = 18765
+    out_dir: str = ""
+    temp_root: str = field(default_factory=lambda: str(pathlib.Path(tempfile.gettempdir()) / "win_gui_agent"))
+    auth_token: str = ""
+    security_mode: str = "interactive"  # "read_only" | "test_sandbox" | "interactive" | "admin"
+    auto_wait_s: float = 0.0
+    max_sessions: int = 16
+    max_body_bytes: int = 2 * 1024 * 1024
+    ocr_timeout_s: float = 15.0
+    wgc_timeout_s: float = 8.0
+    log_level: str = "INFO"
+    log_json: bool = True
+    redact_passwords_in_images: bool = False
+    allowed_write_roots: list[str] = field(default_factory=list)
+    allowed_executables: list[str] = field(default_factory=list)
+    config_source: str = "defaults"
+
+    @classmethod
+    def load(
+        cls,
+        config_path: str | pathlib.Path | None = None,
+        cli_overrides: dict[str, Any] | None = None,
+        env: dict[str, str] | None = None,
+    ) -> "WinGuiSettings":
+        env_map = env if env is not None else os.environ
+        file_data: dict[str, Any] = {}
+        src = "defaults"
+
+        candidate: pathlib.Path | None = None
+        if config_path:
+            candidate = pathlib.Path(config_path)
+        elif env_map.get("WINGUI_CONFIG"):
+            candidate = pathlib.Path(env_map["WINGUI_CONFIG"])
+        else:
+            for fname in ("win-gui-agent.toml", "win-gui-agent.json"):
+                p = pathlib.Path.cwd() / fname
+                if p.is_file():
+                    candidate = p
+                    break
+
+        if candidate is not None and candidate.is_file():
+            src = str(candidate.resolve())
+            if candidate.suffix.lower() == ".toml":
+                raw = tomllib.loads(candidate.read_text(encoding="utf-8"))
+                file_data = dict(raw.get("win_gui_agent") if isinstance(raw.get("win_gui_agent"), dict) else raw)
+            else:
+                raw = json.loads(candidate.read_text(encoding="utf-8"))
+                file_data = dict(raw.get("win_gui_agent") if isinstance(raw.get("win_gui_agent"), dict) else raw)
+
+        s = cls(config_source=src)
+        for key in (
+            "host",
+            "port",
+            "out_dir",
+            "temp_root",
+            "auth_token",
+            "security_mode",
+            "auto_wait_s",
+            "max_sessions",
+            "max_body_bytes",
+            "ocr_timeout_s",
+            "wgc_timeout_s",
+            "log_level",
+            "log_json",
+            "redact_passwords_in_images",
+            "allowed_write_roots",
+            "allowed_executables",
+        ):
+            if key in file_data and file_data[key] is not None:
+                setattr(s, key, file_data[key])
+
+        if env_map.get("WINGUI_HOST"):
+            s.host = env_map["WINGUI_HOST"].strip()
+        if env_map.get("WINGUI_PORT"):
+            s.port = int(env_map["WINGUI_PORT"])
+        if env_map.get("WINGUI_OUT_DIR"):
+            s.out_dir = env_map["WINGUI_OUT_DIR"].strip()
+        if env_map.get("WINGUI_TEMP_ROOT"):
+            s.temp_root = env_map["WINGUI_TEMP_ROOT"].strip()
+        if env_map.get("WINGUI_AUTH_TOKEN"):
+            s.auth_token = env_map["WINGUI_AUTH_TOKEN"].strip()
+        if env_map.get("WINGUI_SECURITY_MODE"):
+            s.security_mode = env_map["WINGUI_SECURITY_MODE"].strip().lower()
+        if env_map.get("WINGUI_AUTO_WAIT_S"):
+            s.auto_wait_s = float(env_map["WINGUI_AUTO_WAIT_S"])
+        if env_map.get("WINGUI_MAX_SESSIONS"):
+            s.max_sessions = int(env_map["WINGUI_MAX_SESSIONS"])
+        if env_map.get("WINGUI_MAX_BODY_BYTES"):
+            s.max_body_bytes = int(env_map["WINGUI_MAX_BODY_BYTES"])
+        if env_map.get("WINGUI_OCR_TIMEOUT_S"):
+            s.ocr_timeout_s = float(env_map["WINGUI_OCR_TIMEOUT_S"])
+        if env_map.get("WINGUI_WGC_TIMEOUT_S"):
+            s.wgc_timeout_s = float(env_map["WINGUI_WGC_TIMEOUT_S"])
+        if env_map.get("WINGUI_LOG_LEVEL"):
+            s.log_level = env_map["WINGUI_LOG_LEVEL"].strip().upper()
+        if "WINGUI_LOG_JSON" in env_map:
+            s.log_json = _parse_bool_env(env_map.get("WINGUI_LOG_JSON"), s.log_json)
+        if "WINGUI_REDACT_PASSWORDS" in env_map:
+            s.redact_passwords_in_images = _parse_bool_env(
+                env_map.get("WINGUI_REDACT_PASSWORDS"), s.redact_passwords_in_images
+            )
+        if env_map.get("WINGUI_ALLOWED_WRITE_ROOTS"):
+            s.allowed_write_roots = [
+                x.strip() for x in env_map["WINGUI_ALLOWED_WRITE_ROOTS"].split(os.pathsep) if x.strip()
+            ]
+        if env_map.get("WINGUI_ALLOWED_EXECUTABLES"):
+            s.allowed_executables = [
+                x.strip() for x in env_map["WINGUI_ALLOWED_EXECUTABLES"].split(os.pathsep) if x.strip()
+            ]
+
+        for key, val in (cli_overrides or {}).items():
+            if val is not None and hasattr(s, key):
+                setattr(s, key, val)
+
+        s.port = int(s.port)
+        s.max_sessions = max(1, int(s.max_sessions))
+        s.max_body_bytes = max(1024, int(s.max_body_bytes))
+        s.auto_wait_s = max(0.0, float(s.auto_wait_s))
+        return s

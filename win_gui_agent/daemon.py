@@ -42,7 +42,10 @@ from win_gui_agent.grounding import (
     type_into_grounded_element,
 )
 from win_gui_agent.linter import lint_window_layout
+from win_gui_agent.logging_config import get_logger, log_context
 from win_gui_agent.recorder import export_recorded_scenario
+
+_log = get_logger("daemon")
 from win_gui_agent.sandboxes import NoneSandbox, SandboxProvider, create_sandbox, prune_orphans
 from win_gui_agent.semantic import (
     clipboard_get,
@@ -212,6 +215,10 @@ class GuiSessionController:
         )
         if len(self.events) > 600:
             self.events = self.events[-600:]
+        _log.info(
+            "session_event",
+            extra={"action": action, "data": {"summary": summary, "window_cls": window_cls, "passed": passed}},
+        )
 
     def _next_shot_path(self, cls_name: str, suffix: str = "") -> pathlib.Path:
         self._shot_seq += 1

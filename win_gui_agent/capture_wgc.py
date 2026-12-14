@@ -14,6 +14,10 @@ from typing import Any
 
 from PIL import Image
 
+from win_gui_agent.logging_config import get_logger
+
+_log = get_logger("capture_wgc")
+
 # Persistent PowerShell + C# Direct3D11 / WinRT Windows Graphics Capture helper.
 # Captures occluded / GPU-accelerated windows (DirectX, OpenGL, Vulkan, Electron, WebView2)
 # directly via IGraphicsCaptureItemInterop::CreateForWindow + Direct3D11CaptureFramePool.
@@ -426,11 +430,13 @@ class _GpuCaptureWorker:
                 strat = str(res.get("strategy", "wgc_d3d11"))
             with Image.open(out_p) as im:
                 return strat, im.convert("RGB")
-        except TimeoutError:
+        except TimeoutError as exc:
+            _log.warning("wgc_worker_timeout", extra={"data": {"hwnd": hwnd, "error": str(exc)}})
             with self._lock:
                 self.close()
             return "none", None
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            _log.debug("wgc_capture_fallback", extra={"data": {"hwnd": hwnd, "error": str(exc)}})
             return "none", None
         finally:
             out_p.unlink(missing_ok=True)

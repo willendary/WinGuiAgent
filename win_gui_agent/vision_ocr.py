@@ -17,7 +17,10 @@ from typing import Any
 from PIL import Image
 
 from win_gui_agent.errors import ActionTimeoutError
+from win_gui_agent.logging_config import get_logger
 from win_gui_agent.win32_backend import norm_label
+
+_log = get_logger("vision_ocr")
 
 _WINRT_OCR_WORKER_PS = r"""
 $ErrorActionPreference = 'Stop'
@@ -224,7 +227,8 @@ class _PersistentWinRtOcrWorker:
                         if len(self._cache) > 32:
                             self._cache.popitem(last=False)
                     return json.loads(json.dumps(result))
-                except (BrokenPipeError, OSError, TimeoutError, json.JSONDecodeError):
+                except (BrokenPipeError, OSError, TimeoutError, json.JSONDecodeError) as exc:
+                    _log.warning("ocr_worker_retry", extra={"data": {"attempt": attempt + 1, "error": str(exc)}})
                     self.close()
                     if attempt == 1:
                         raise

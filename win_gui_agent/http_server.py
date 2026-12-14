@@ -12,7 +12,10 @@ from typing import Any, Callable, TYPE_CHECKING
 import urllib.parse
 
 from win_gui_agent.errors import serialize_error
+from win_gui_agent.logging_config import get_logger, log_context
 from win_gui_agent.viewer import LIVE_HTML
+
+_log = get_logger("http_server")
 
 if TYPE_CHECKING:
     from win_gui_agent.daemon import SessionManager
@@ -32,7 +35,7 @@ def create_http_server(
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
+            _log.debug("http_access", extra={"data": {"message": format % args}})
 
         def _send_json(self, status: int, body: dict[str, Any]) -> None:
             raw = json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")
