@@ -17,6 +17,7 @@ from PIL import Image
 from win_gui_agent import __version__
 from win_gui_agent.compare_builds import compare_builds
 from win_gui_agent.daemon import SessionManager
+from win_gui_agent.errors import InvalidArgumentError, serialize_error
 from win_gui_agent.vision import resize_for_ai_tokens
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -763,7 +764,7 @@ class McpServer:
                 if lean and name in ("gui_start", "gui_attach", "gui_click", "gui_type", "gui_key", "gui_window", "gui_menu"):
                     res = self._strip_verbose_elements(res)
             else:
-                raise ValueError(f"Unknown MCP tool: {name}")
+                raise InvalidArgumentError(f"Unknown MCP tool: {name}", details={"tool": name})
 
         img_block = None
         if include_img:
@@ -816,6 +817,7 @@ class McpServer:
                 }
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
         except Exception as exc:  # noqa: BLE001
+            _, err_payload = serialize_error(exc)
             if method == "tools/call":
                 return {
                     "jsonrpc": "2.0",
@@ -824,7 +826,7 @@ class McpServer:
                         "content": [
                             {
                                 "type": "text",
-                                "text": json.dumps({"error": str(exc), "error_type": type(exc).__name__}, ensure_ascii=False),
+                                "text": json.dumps(err_payload, ensure_ascii=False),
                             }
                         ],
                         "isError": True,
@@ -833,7 +835,7 @@ class McpServer:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {"code": -32000, "message": str(exc)},
+                "error": {"code": -32000, "message": err_payload["error"], "data": err_payload},
             }
 
     def shutdown(self) -> None:

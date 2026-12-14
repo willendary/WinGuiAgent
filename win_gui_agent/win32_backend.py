@@ -11,6 +11,8 @@ import time
 from typing import Any, Iterable
 
 from PIL import Image, ImageDraw
+
+from win_gui_agent.errors import WindowNotFoundError
 import uiautomation as auto
 
 u32 = ctypes.windll.user32
@@ -635,21 +637,29 @@ def select_window(
     pid_set = get_process_tree_pids(pids) if isinstance(pids, int) else set(pids)
     wins = enum_all_windows(pids=pid_set)
     if not wins:
-        raise RuntimeError(f"Nenhuma janela visivel encontrada para PIDs={sorted(pid_set)}")
+        raise WindowNotFoundError(
+            f"Nenhuma janela visivel encontrada para PIDs={sorted(pid_set)}",
+            hint="Aguarde o carregamento da aplicacao ou verifique se a janela esta minimizada.",
+            details={"pids": sorted(pid_set)},
+        )
     if hwnd is not None:
         for w in wins:
             if w["hwnd"] == int(hwnd):
                 return w
-        raise RuntimeError(f"Janela hwnd={hwnd} nao encontrada entre janelas visiveis de PIDs={sorted(pid_set)}")
+        raise WindowNotFoundError(
+            f"Janela hwnd={hwnd} nao encontrada entre janelas visiveis de PIDs={sorted(pid_set)}",
+            details={"hwnd": hwnd, "pids": sorted(pid_set)},
+        )
     if cls or title:
         for w in wins:
             cls_ok = True if not cls else cls.lower() in w["cls"].lower()
             tit_ok = True if not title else title.lower() in w["title"].lower()
             if cls_ok and tit_ok:
                 return w
-        raise RuntimeError(
+        raise WindowNotFoundError(
             f"Janela nao encontrada (cls={cls!r}, title={title!r}). Visiveis: "
-            + ", ".join(f"{w['cls']}:{w['title']!r}" for w in wins)
+            + ", ".join(f"{w['cls']}:{w['title']!r}" for w in wins),
+            details={"cls": cls, "title": title, "visible": [w["cls"] for w in wins]},
         )
     ignore_l = {c.lower() for c in ignore_classes}
     for w in wins:
@@ -1422,215 +1432,13 @@ def type_into(
 
 
 # ---------------------------------------------------------------------------
-# Window Management (Resize / Move / Maximize / Minimize / Restore / Close)
-# ---------------------------------------------------------------------------
-def manage_window(
-    hwnd: int,
-    action: str,
-    x: int | None = None,
-    y: int | None = None,
-    w: int | None = None,
-    h: int | None = None,
-) -> dict[str, Any]:
-    act = action.strip().lower()
-    l, t, r, b = get_rect(hwnd)
-    cur_w, cur_h = r - l, b - t
-    if act == "maximize":
-        u32.ShowWindow(hwnd, SW_SHOWMAXIMIZED)
-    elif act == "minimize":
-        u32.ShowWindow(hwnd, SW_SHOWMINIMIZED)
-    elif act == "restore":
-        u32.ShowWindow(hwnd, SW_RESTORE)
-    elif act == "focus":
-        u32.ShowWindow(hwnd, SW_RESTORE)
-        u32.SetForegroundWindow(hwnd)
-        focus_window_control(hwnd)
-    elif act == "close":
-        u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-    elif act in ("move", "resize", "bounds"):
-        nx = l if x is None else int(x)
-        ny = t if y is None else int(y)
-        nw = cur_w if w is None else max(100, int(w))
-        nh = cur_h if h is None else max(80, int(h))
-        u32.ShowWindow(hwnd, SW_SHOWNORMAL)
-        u32.MoveWindow(hwnd, nx, ny, nw, nh, True)
-    else:
-        raise ValueError(
-            f"Acao de janela desconhecida: {action!r}. Use maximize, minimize, restore, focus, close, move, resize ou bounds."
-        )
-    time.sleep(0.15)
-    nl, nt, nr, nb = get_rect(hwnd)
-    return {
-        "action": act,
-        "hwnd": hwnd,
-        "rect": [nl, nt, nr, nb],
-        "w": nr - nl,
-        "h": nb - nt,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Menu Inspection & Invocation (Win32 HMENU + #32768 Popup + UIA Menu Fallback)
-# ---------------------------------------------------------------------------
-def _enum_pids_windows_by_cls(pids: set[int], target_cls: str) -> list[int]:
-    hwnds: list[int] = []
-
-    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-    def cb(hwnd, _):
-        wpid = wt.DWORD()
-        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
-        if int(wpid.value) in pids and get_class_name(hwnd) == target_cls:
-            hwnds.append(int(hwnd))
-        return True
-
-    u32.EnumWindows(cb, 0)
-    return hwnds
-
-
-def _walk_hmenu(hmenu: int, prefix: str = "", out: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    if out is None:
-        out = []
-    if not hmenu:
-        return out
-    count = u32.GetMenuItemCount(hmenu)
-    for pos in range(max(0, count)):
-        buf = ctypes.create_unicode_buffer(256)
-        n = u32.GetMenuStringW(hmenu, pos, buf, 256, MF_BYPOSITION)
-        raw_label = buf.value if n > 0 else ""
-        label = raw_label.replace("&", "").split("\t", 1)[0].strip()
-        if not label:
-            continue
-        path = f"{prefix} > {label}" if prefix else label
-        state = u32.GetMenuState(hmenu, pos, MF_BYPOSITION)
-        enabled = not bool(state & (MF_GRAYED | MF_DISABLED))
-        sub = u32.GetSubMenu(hmenu, pos)
-        item_id = int(u32.GetMenuItemID(hmenu, pos))
-        if sub:
-            out.append({"path": path, "label": label, "id": None, "enabled": enabled, "has_submenu": True, "source": "hmenu"})
-            _walk_hmenu(sub, prefix=path, out=out)
-        else:
-            out.append({"path": path, "label": label, "id": item_id, "enabled": enabled, "has_submenu": False, "source": "hmenu"})
-    return out
-
-
-def _list_uia_menu_items(hwnd: int) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    try:
-        root = auto.ControlFromHandle(hwnd)
-        for ch in root.GetChildren():
-            if ch.ControlTypeName in ("MenuBarControl", "MenuControl"):
-                for mi in ch.GetChildren():
-                    nm = (mi.Name or "").strip()
-                    if nm:
-                        items.append(
-                            {
-                                "path": nm,
-                                "label": nm,
-                                "id": None,
-                                "enabled": bool(mi.IsEnabled),
-                                "has_submenu": False,
-                                "source": "uia",
-                            }
-                        )
-    except Exception:  # noqa: BLE001
-        pass
-    return items
-
-
-def list_menu_items(hwnd: int) -> list[dict[str, Any]]:
-    """Enumerate Win32 HMENU items for #32768 popup or window MainMenu, falling back to UIA MenuBar."""
-    cls = get_class_name(hwnd)
-    if cls == "#32768":
-        res = ctypes.c_size_t()
-        ok = u32.SendMessageTimeoutW(hwnd, MN_GETHMENU, 0, 0, SMTO_ABORTIFHUNG, 1500, ctypes.byref(res))
-        hmenu = int(res.value) if ok else 0
-    else:
-        hmenu = int(u32.GetMenu(hwnd) or 0)
-    items = _walk_hmenu(hmenu)
-    if items:
-        return items
-    return _list_uia_menu_items(hwnd)
-
-
-def match_menu_item(items: list[dict[str, Any]], path: str) -> dict[str, Any]:
-    """Find a clickable menu item by exact or partial normalized path."""
-    needle = " > ".join(norm_label(part) for part in path.split(">") if part.strip())
-    if not needle:
-        raise ValueError("Caminho do menu vazio.")
-    actionable = [
-        it
-        for it in items
-        if not it.get("has_submenu")
-        and (it.get("source") == "uia" or it.get("id") not in (None, 0xFFFFFFFF, -1))
-    ]
-    for it in actionable:
-        if norm_label(it["path"]) == needle:
-            return it
-    for it in actionable:
-        if norm_label(it["label"]) == needle:
-            return it
-    for it in actionable:
-        if needle in norm_label(it["path"]):
-            return it
-    raise RuntimeError(
-        f"Item de menu {path!r} nao encontrado. Disponiveis: {[it['path'] for it in actionable[:25]]}"
-    )
-
-
-def invoke_menu_item(pids: set[int] | int, hwnd: int, path: str) -> dict[str, Any]:
-    """Invoke a Win32/Delphi menu item by WM_COMMAND or fallback to UIA MenuItem Expand/Invoke."""
-    pid_set = get_process_tree_pids(pids) if isinstance(pids, int) else set(pids)
-    items = list_menu_items(hwnd)
-    item = match_menu_item(items, path)
-    if not item["enabled"]:
-        raise RuntimeError(f"Item de menu desabilitado: {item['path']!r}")
-
-    if item.get("source") == "uia":
-        root = auto.ControlFromHandle(hwnd)
-        parts = [norm_label(p) for p in path.split(">") if p.strip()]
-        cur = root
-        for part in parts:
-            found = None
-            for node in cur.GetChildren():
-                if node.ControlTypeName in ("MenuBarControl", "MenuControl"):
-                    for mi in node.GetChildren():
-                        if norm_label(mi.Name or "") == part:
-                            found = mi
-                            break
-                elif norm_label(node.Name or "") == part:
-                    found = node
-                if found:
-                    break
-            if not found:
-                raise RuntimeError(f"Item UIA de menu nao encontrado: {part!r}")
-            try:
-                found.GetExpandCollapsePattern().Expand()
-                time.sleep(0.15)
-            except Exception:  # noqa: BLE001
-                found.GetInvokePattern().Invoke()
-            cur = found
-        return {"method": "uia_menu", "source_cls": get_class_name(hwnd), "item": item}
-
-    cls = get_class_name(hwnd)
-    targets: list[int] = []
-    if cls == "#32768":
-        owner = int(u32.GetWindow(hwnd, GW_OWNER) or 0)
-        util_wins = _enum_pids_windows_by_cls(pid_set, "TPUtilWindow")
-        for candidate in [*util_wins, owner]:
-            if candidate and candidate not in targets:
-                targets.append(candidate)
-        u32.PostMessageW(hwnd, WM_KEYDOWN, VK_MAP["ESC"], 0)
-        u32.PostMessageW(hwnd, WM_KEYUP, VK_MAP["ESC"], 0xC0000001)
-        time.sleep(0.08)
-    else:
-        targets = [hwnd]
-
-    for tgt in targets:
-        u32.PostMessageW(tgt, WM_COMMAND, int(item["id"]), 0)
-
-    return {
-        "method": "win32_wm_command",
-        "source_cls": cls,
-        "item": item,
-        "targets": targets,
-    }
+# Re-exported modular window/menu subsystem (Issue #4 — 100% backward compatible)
+from win_gui_agent.win32_menus import (  # noqa: E402,F401
+    _enum_pids_windows_by_cls,
+    _list_uia_menu_items,
+    _walk_hmenu,
+    invoke_menu_item,
+    list_menu_items,
+    manage_window,
+    match_menu_item,
+)

@@ -7,6 +7,7 @@ from typing import Any
 
 import uiautomation as auto
 
+from win_gui_agent.errors import ElementNotFoundError, InvalidArgumentError
 from win_gui_agent.win32_backend import (
     bm_click_timeout,
     capture_window_image,
@@ -244,14 +245,21 @@ def resolve_element(
         for el in elements:
             if el.get("ref") == int(ref):
                 return el, f"ref:{ref}"
-        raise RuntimeError(f"Elemento ref={ref} nao encontrado (disponiveis: 1..{len(elements)}).")
+        raise ElementNotFoundError(
+            f"Elemento ref={ref} nao encontrado (disponiveis: 1..{len(elements)}).",
+            hint="Chame inspect novamente para atualizar os refs [1..N] da tela atual.",
+            details={"ref": ref, "available_count": len(elements)},
+        )
 
     if automation_id:
         aid_l = automation_id.strip().lower()
         for el in elements:
             if (el.get("automation_id") or "").lower() == aid_l:
                 return el, f"automation_id:{automation_id}"
-        raise RuntimeError(f"Elemento automation_id={automation_id!r} nao encontrado.")
+        raise ElementNotFoundError(
+            f"Elemento automation_id={automation_id!r} nao encontrado.",
+            details={"automation_id": automation_id},
+        )
 
     if child_hwnd is not None:
         for el in elements:
@@ -277,7 +285,7 @@ def resolve_element(
         for el in elements:
             if el.get("child_idx") == int(child_idx):
                 return el, f"child_idx:{child_idx}"
-        raise RuntimeError(f"Elemento child_idx={child_idx} nao encontrado.")
+        raise ElementNotFoundError(f"Elemento child_idx={child_idx} nao encontrado.")
 
     if name is not None:
         needle = norm_label(name)
@@ -293,9 +301,11 @@ def resolve_element(
         for el in pool:
             if needle in norm_label(el.get("name", "")) or needle in norm_label(el.get("text", "")):
                 return el, f"name_substr:{el.get('name') or el.get('text')!r}"
-        raise RuntimeError(
+        raise ElementNotFoundError(
             f"Controle name={name!r} (type={control_type!r}) nao encontrado. "
-            f"Exemplos: {[(e.get('ref'), e.get('control_type'), e.get('name')) for e in pool[:15]]}"
+            f"Exemplos: {[(e.get('ref'), e.get('control_type'), e.get('name')) for e in pool[:15]]}",
+            hint="Chame inspect(ocr_enrich=true) para conferir rotulos ou aumente timeout_s.",
+            details={"name": name, "control_type": control_type},
         )
 
     if control_type:
@@ -303,9 +313,9 @@ def resolve_element(
         for el in elements:
             if ct_filter in (el.get("control_type") or "").lower():
                 return el, f"control_type:{el.get('control_type')}"
-        raise RuntimeError(f"Nenhum controle com control_type={control_type!r} encontrado.")
+        raise ElementNotFoundError(f"Nenhum controle com control_type={control_type!r} encontrado.")
 
-    raise RuntimeError("Informe --ref, --name, --automation-id, --control-type, --child-idx, --child-hwnd ou --x/--y.")
+    raise InvalidArgumentError("Informe --ref, --name, --automation-id, --control-type, --child-idx, --child-hwnd ou --x/--y.")
 
 
 def _find_live_uia_node(parent_hwnd: int, el: dict[str, Any], max_nodes: int = 160) -> Any | None:
