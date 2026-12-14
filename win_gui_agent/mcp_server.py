@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import io
 import json
-import os
 import pathlib
 import sys
 import time
@@ -20,9 +19,9 @@ from win_gui_agent.daemon import SessionManager
 from win_gui_agent.errors import InvalidArgumentError, serialize_error
 from win_gui_agent.logging_config import get_logger, log_context
 from win_gui_agent.security import SecurityPolicy
+from win_gui_agent.vision import resize_for_ai_tokens
 
 _log = get_logger("mcp_server")
-from win_gui_agent.vision import resize_for_ai_tokens
 
 PROTOCOL_VERSION = "2024-11-05"
 

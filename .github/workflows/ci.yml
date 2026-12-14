@@ -56,7 +56,9 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install package with GPU & dev extras
-        run: python -m pip install -e ".[gpu,dev]" --no-build-isolation
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[gpu,dev]"
       - name: Environment doctor (fast)
         run: win-gui-agent doctor --json --fast
       - name: Run deterministic unit & contract tests
@@ -65,13 +67,16 @@ jobs:
           pytest -v --junitxml=junit-py${{ matrix.python-version }}.xml `
             tests/test_errors_and_contracts.py `
             tests/test_logging_and_config.py `
+            tests/test_security_policy.py `
             tests/test_security_http.py `
+            tests/test_crash_and_hang.py `
             tests/test_mcp_contracts.py `
             tests/test_cli_client.py `
             tests/test_recorder.py `
             tests/test_semantic_controls.py `
             tests/test_capture_cascade.py `
             tests/test_doctor.py `
+            tests/test_docs_and_examples.py `
             tests/test_sandboxes.py `
             tests/test_grounding_and_win32.py `
             tests/test_vision.py `

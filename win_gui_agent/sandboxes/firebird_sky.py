@@ -116,7 +116,8 @@ class FirebirdSkySandbox(SandboxProvider):
         self.tmp_main_fdb = self.tmp_dir / self.source_fdb.name
         self.copied_fdbs: list[pathlib.Path] = []
         self.server_profile_name = f"SkyGuiTmp_{self.session_id}"
-        self.reg_root = f"{cfg.reg_base_key.rstrip('\\')}\\{self.server_profile_name}"
+        base_key = cfg.reg_base_key.rstrip("\\")
+        self.reg_root = f"{base_key}\\{self.server_profile_name}"
         self.prepared = False
 
     def prepare(self) -> dict[str, Any]:

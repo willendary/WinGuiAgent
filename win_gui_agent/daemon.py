@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 import hashlib
-import json
 import os
 import pathlib
 import queue
