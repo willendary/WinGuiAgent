@@ -561,12 +561,30 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "gui_assert",
-        "description": "Run visual/layout/responsive/a11y/perf/functional assertions (13 assertion kinds).",
+        "description": "Run visual/layout/responsive/a11y/perf/functional assertions (14 assertion kinds).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "session": _SESS_PROP,
-                "kind": {"type": "string"},
+                "kind": {
+                    "type": "string",
+                    "enum": [
+                        "window_exists",
+                        "window_gone",
+                        "control_exists",
+                        "control_text",
+                        "control_enabled",
+                        "text_visible",
+                        "visual_match",
+                        "template_match",
+                        "layout_clean",
+                        "responsive_clean",
+                        "a11y_clean",
+                        "perf_budget",
+                        "no_crash",
+                        "no_hang",
+                    ],
+                },
                 "window_cls": {"type": "string"},
                 "window_title": {"type": "string"},
                 "ref": {"type": "integer"},
@@ -638,6 +656,82 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+_TOOLS_BY_NAME: dict[str, dict[str, Any]] = {t["name"]: t for t in TOOLS}
+
+MCP_PROMPTS: list[dict[str, Any]] = [
+    {
+        "name": "audit-screen",
+        "description": "Auditoria visual, de layout, acessibilidade (Tab-Order) e performance de uma janela Windows.",
+        "arguments": [
+            {"name": "session", "description": "Nome da sessao ativa (padrao: default).", "required": False},
+            {"name": "app_hint", "description": "Contexto da tela sendo auditada.", "required": False},
+        ],
+    },
+    {
+        "name": "investigate-failure",
+        "description": "Fluxo guiado de investigacao forense de falha GUI (crash, UIPI, OCR, lupa crop e diff).",
+        "arguments": [
+            {"name": "session", "description": "Nome da sessao ativa.", "required": False},
+            {"name": "symptom", "description": "Descricao do erro ou sintoma observado.", "required": True},
+        ],
+    },
+    {
+        "name": "compare-builds",
+        "description": "Comparacao A/B automatizada de duas versoes de um executavel Windows com triagem de regressoes.",
+        "arguments": [
+            {"name": "old_exe", "description": "Caminho do executavel anterior (baseline).", "required": True},
+            {"name": "new_exe", "description": "Caminho do executavel novo (candidato).", "required": True},
+            {"name": "scenario", "description": "Caminho do cenario JSON a executar em ambas versoes.", "required": True},
+        ],
+    },
+    {
+        "name": "exploratory-qa",
+        "description": "Sessao segura de QA exploratorio em sandbox sem acoes destrutivas.",
+        "arguments": [
+            {"name": "exe_path", "description": "Executavel alvo para testar.", "required": True},
+            {"name": "sandbox", "description": "Sandbox recomendado (tempdir, sqlite, config_backup, firebird_sky).", "required": False},
+        ],
+    },
+]
+
+
+def validate_tool_arguments(tool_def: dict[str, Any], args: dict[str, Any]) -> None:
+    """Validate MCP tool arguments against its JSON Schema (required, primitive types & enums)."""
+    schema = tool_def.get("inputSchema") or {}
+    required = schema.get("required") or []
+    missing = [k for k in required if k not in args or args[k] is None or args[k] == ""]
+    if missing:
+        raise InvalidArgumentError(
+            f"Parametro(s) obrigatorio(s) ausente(s) em '{tool_def['name']}': {', '.join(missing)}",
+            hint=f"Forneca os campos obrigatorios {missing} conforme o inputSchema de {tool_def['name']}.",
+            details={"tool": tool_def["name"], "missing_fields": missing},
+        )
+    props = schema.get("properties") or {}
+    for k, val in args.items():
+        if val is None or k not in props:
+            continue
+        ps = props[k]
+        expected_type = ps.get("type")
+        if expected_type == "string" and not isinstance(val, str):
+            raise InvalidArgumentError(f"Parametro '{k}' deve ser string.", details={"tool": tool_def["name"], "field": k})
+        elif expected_type == "boolean" and not isinstance(val, bool):
+            raise InvalidArgumentError(f"Parametro '{k}' deve ser boolean.", details={"tool": tool_def["name"], "field": k})
+        elif expected_type == "integer" and (isinstance(val, bool) or not isinstance(val, int)):
+            raise InvalidArgumentError(f"Parametro '{k}' deve ser integer.", details={"tool": tool_def["name"], "field": k})
+        elif expected_type == "number" and (isinstance(val, bool) or not isinstance(val, (int, float))):
+            raise InvalidArgumentError(f"Parametro '{k}' deve ser number.", details={"tool": tool_def["name"], "field": k})
+        elif expected_type == "array" and not isinstance(val, list):
+            raise InvalidArgumentError(f"Parametro '{k}' deve ser array.", details={"tool": tool_def["name"], "field": k})
+        elif expected_type == "object" and not isinstance(val, dict):
+            raise InvalidArgumentError(f"Parametro '{k}' deve ser object.", details={"tool": tool_def["name"], "field": k})
+        allowed_enum = ps.get("enum")
+        if allowed_enum is not None and val not in allowed_enum:
+            raise InvalidArgumentError(
+                f"Valor invalido para '{k}': {val!r}. Valores permitidos: {allowed_enum}.",
+                details={"tool": tool_def["name"], "field": k, "allowed": allowed_enum},
+            )
+
+
 def default_mcp_out_dir() -> pathlib.Path:
     settings = WinGuiSettings.load()
     if settings.out_dir:
@@ -656,6 +750,7 @@ class McpServer:
         self,
         out_dir: str | pathlib.Path | None = None,
         policy: SecurityPolicy | None = None,
+        max_image_bytes: int = 1_500_000,
     ) -> None:
         settings = WinGuiSettings.load()
         resolved = pathlib.Path(out_dir).resolve() if out_dir else default_mcp_out_dir()
@@ -666,6 +761,7 @@ class McpServer:
             redact_passwords_in_images=settings.redact_passwords_in_images,
         )
         self.policy = eff_policy
+        self.max_image_bytes = max(32_000, int(max_image_bytes))
         self.manager = SessionManager(
             base_out_dir=resolved,
             max_sessions=settings.max_sessions,
@@ -693,16 +789,25 @@ class McpServer:
                     return pathlib.Path(val)
         return None
 
-    def _encode_image_for_mcp(self, img_path: pathlib.Path, max_w: int) -> tuple[str, float]:
-        if max_w <= 0:
-            return base64.b64encode(img_path.read_bytes()).decode("ascii"), 1.0
+    def _encode_image_for_mcp(self, img_path: pathlib.Path, max_w: int) -> tuple[str, float, str]:
         with Image.open(img_path) as im:
-            scaled, ratio = resize_for_ai_tokens(im.convert("RGB"), max_width=max_w)
-            if ratio == 1.0:
-                return base64.b64encode(img_path.read_bytes()).decode("ascii"), 1.0
-            buf = io.BytesIO()
-            scaled.save(buf, format="PNG", optimize=True)
-            return base64.b64encode(buf.getvalue()).decode("ascii"), ratio
+            rgb = im.convert("RGB")
+            if max_w > 0:
+                scaled, ratio = resize_for_ai_tokens(rgb, max_width=max_w)
+            else:
+                scaled, ratio = rgb, 1.0
+            if ratio == 1.0 and img_path.suffix.lower() == ".png":
+                raw = img_path.read_bytes()
+            else:
+                buf = io.BytesIO()
+                scaled.save(buf, format="PNG", optimize=True)
+                raw = buf.getvalue()
+            if len(raw) <= self.max_image_bytes:
+                return base64.b64encode(raw).decode("ascii"), ratio, "image/png"
+            # Adaptive JPEG fallback when PNG exceeds MCP byte ceiling
+            jbuf = io.BytesIO()
+            scaled.save(jbuf, format="JPEG", quality=82, optimize=True)
+            return base64.b64encode(jbuf.getvalue()).decode("ascii"), ratio, "image/jpeg"
 
     def _strip_verbose_elements(self, res: dict[str, Any]) -> dict[str, Any]:
         state = res.get("state") if isinstance(res.get("state"), dict) else res
@@ -713,88 +818,221 @@ class McpServer:
                     del w["elements"]
         return res
 
+    def _list_resources(self) -> list[dict[str, Any]]:
+        resources: list[dict[str, Any]] = [
+            {
+                "uri": "wga://sessions",
+                "name": "Active Sessions",
+                "description": "Lista todas as sessoes GUI ativas e respectivos estados de saude.",
+                "mimeType": "application/json",
+            },
+            {
+                "uri": "wga://policy",
+                "name": "Active Security Policy",
+                "description": "Politica de seguranca ativa (modo, guardrails destrutivos e redacao).",
+                "mimeType": "application/json",
+            },
+        ]
+        for sname in list(self.manager.list_sessions().get("sessions", {}).keys()):
+            resources.extend(
+                [
+                    {
+                        "uri": f"wga://session/{sname}/health",
+                        "name": f"Session '{sname}' Health",
+                        "description": f"Status, UIPI e ultima metrica da sessao '{sname}'.",
+                        "mimeType": "application/json",
+                    },
+                    {
+                        "uri": f"wga://session/{sname}/events",
+                        "name": f"Session '{sname}' Events",
+                        "description": f"Linha do tempo de eventos e assercoes da sessao '{sname}'.",
+                        "mimeType": "application/json",
+                    },
+                    {
+                        "uri": f"wga://session/{sname}/perf",
+                        "name": f"Session '{sname}' Perf",
+                        "description": f"Telemetria RAM/GDI/USER/CPU/latencia da sessao '{sname}'.",
+                        "mimeType": "application/json",
+                    },
+                ]
+            )
+        return resources
+
+    def _read_resource(self, uri: str) -> dict[str, Any]:
+        u = uri.strip()
+        if u == "wga://sessions":
+            data: Any = self.manager.list_sessions()
+        elif u == "wga://policy":
+            data = {
+                "mode": str(self.policy.mode),
+                "require_confirm_destructive": self.policy.require_confirm_destructive,
+                "redact_passwords_in_images": self.policy.redact_passwords_in_images,
+                "allowed_executables": list(self.policy.allowed_executables),
+            }
+        elif u.startswith("wga://session/"):
+            rest = u[len("wga://session/") :]
+            parts = rest.split("/", 1)
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                raise InvalidArgumentError(f"URI de resource invalida: {uri!r}")
+            sname, kind = parts[0], parts[1]
+            ctrl = self.manager.get(sname, create=False)
+            if kind == "health":
+                data = ctrl.health()
+            elif kind == "events":
+                data = ctrl.events_snapshot()
+            elif kind == "perf":
+                data = ctrl.perf_summary()
+            else:
+                raise InvalidArgumentError(f"Resource de sessao desconhecido: {kind!r}")
+        else:
+            raise InvalidArgumentError(f"Resource URI nao suportada: {uri!r}")
+        return {
+            "contents": [
+                {
+                    "uri": u,
+                    "mimeType": "application/json",
+                    "text": json.dumps(data, ensure_ascii=False, indent=2),
+                }
+            ]
+        }
+
+    def _get_prompt(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        sess = str(arguments.get("session") or "default")
+        if name == "audit-screen":
+            hint = str(arguments.get("app_hint") or "tela atual")
+            text = (
+                f"Audite '{hint}' na sessao '{sess}': "
+                f"1) chame gui_inspect(session='{sess}', ocr_enrich=true, delta=true); "
+                f"2) execute gui_lint(session='{sess}', use_ocr=true) e gui_a11y_audit(session='{sess}'); "
+                f"3) execute gui_responsive_audit(session='{sess}') se a janela for redimensionavel; "
+                f"4) colete gui_perf(session='{sess}') e consolide os achados por severidade."
+            )
+        elif name == "investigate-failure":
+            symptom = str(arguments.get("symptom") or "").strip()
+            if not symptom:
+                raise InvalidArgumentError("Argumento 'symptom' e obrigatorio no prompt 'investigate-failure'.")
+            text = (
+                f"Investigue o sintoma '{symptom}' na sessao '{sess}': "
+                f"1) leia wga://session/{sess}/health e execute gui_crash_check(session='{sess}'); "
+                f"2) verifique uipi_blocked e perf em gui_perf(session='{sess}'); "
+                f"3) inspecione com gui_inspect(session='{sess}', ocr_enrich=true) e use gui_crop(zoom=2.0, run_ocr=true) na regiao suspeita; "
+                f"4) reporte causa provavel, evidencias e passos de reproducao."
+            )
+        elif name == "compare-builds":
+            for req in ("old_exe", "new_exe", "scenario"):
+                if not arguments.get(req):
+                    raise InvalidArgumentError(f"Argumento '{req}' e obrigatorio no prompt 'compare-builds'.")
+            text = (
+                f"Execute gui_compare_builds(old_exe={arguments['old_exe']!r}, new_exe={arguments['new_exe']!r}, "
+                f"scenario={arguments['scenario']!r}) e apresente regressoes visuais (SSIM/diff), deltas de RAM/GDI e recomendacao de aprovacao ou bloqueio."
+            )
+        elif name == "exploratory-qa":
+            if not arguments.get("exe_path"):
+                raise InvalidArgumentError("Argumento 'exe_path' e obrigatorio no prompt 'exploratory-qa'.")
+            sb = str(arguments.get("sandbox") or "tempdir")
+            text = (
+                f"Inicie {arguments['exe_path']!r} com gui_start(exe_path={arguments['exe_path']!r}, sandbox='{sb}', auto_wait_s=5.0). "
+                "Explore apenas acoes nao destrutivas, rode gui_lint + gui_a11y_audit + gui_crash_check em cada tela relevante, "
+                "e finalize obrigatoriamente com gui_stop()."
+            )
+        else:
+            raise InvalidArgumentError(f"Prompt MCP desconhecido: {name!r}")
+        return {
+            "description": next(p["description"] for p in MCP_PROMPTS if p["name"] == name),
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        tool_def = _TOOLS_BY_NAME.get(name)
+        if tool_def is None:
+            raise InvalidArgumentError(f"Unknown MCP tool: {name}", details={"tool": name})
+        validate_tool_arguments(tool_def, args)
+
         include_img = bool(args.pop("include_image", True))
         max_img_w = int(args.pop("max_image_width", 1280))
         lean = bool(args.pop("lean", True))
-        sess_name = args.pop("session", "default")
+        sess_name = str(args.pop("session", "default") or "default")
 
-        if name == "gui_sessions":
-            res = self.manager.list_sessions()
-        elif name == "gui_diff_sessions":
-            res = self.manager.diff_sessions(args)
-        elif name == "gui_prune":
-            res = self.manager.prune(args)
-        elif name == "gui_compare_builds":
-            self.policy.check_action("compare_builds", args)
-            res = compare_builds(
-                old_exe=str(args["old_exe"]),
-                new_exe=str(args["new_exe"]),
-                scenario=str(args["scenario"]),
-                out_dir=args.get("out_dir") or (self.manager.base_out_dir / f"ab_{int(time.time())}"),
-                max_diff_ratio=float(args.get("max_diff_ratio", 0.01)),
-                max_shift_px=int(args.get("max_shift_px", 1)),
-                min_ssim=float(args.get("min_ssim", 0.97)),
-                junit_path=args.get("junit_path"),
-            )
-        else:
-            ctrl = self.manager.get(sess_name)
-            handlers = {
-                "gui_start": ctrl.start,
-                "gui_attach": ctrl.attach,
-                "gui_windows": ctrl.list_windows,
-                "gui_inspect": ctrl.inspect,
-                "gui_screenshot": ctrl.screenshot,
-                "gui_crop": ctrl.crop,
-                "gui_lint": ctrl.lint,
-                "gui_responsive_audit": ctrl.responsive_audit,
-                "gui_a11y_audit": ctrl.a11y_audit,
-                "gui_perf": ctrl.perf_summary,
-                "gui_approve_baseline": ctrl.approve_baseline,
-                "gui_click": ctrl.click,
-                "gui_hover": ctrl.hover,
-                "gui_type": ctrl.type_text,
-                "gui_key": ctrl.key,
-                "gui_scroll": ctrl.scroll,
-                "gui_drag": ctrl.drag,
-                "gui_window": ctrl.window,
-                "gui_menu": ctrl.menu,
-                "gui_select_option": ctrl.select_option,
-                "gui_set_checkbox": ctrl.set_checkbox,
-                "gui_read_table": ctrl.read_table,
-                "gui_file_dialog": ctrl.file_dialog,
-                "gui_clipboard": ctrl.clipboard,
-                "gui_ocr": ctrl.ocr,
-                "gui_find_image": ctrl.find_image,
-                "gui_diff": ctrl.diff,
-                "gui_wait": ctrl.wait,
-                "gui_assert": ctrl.assert_state,
-                "gui_query": ctrl.query,
-                "gui_export_scenario": ctrl.export_scenario,
-                "gui_stop": ctrl.stop,
-            }
-            if name == "gui_crash_check":
-                res = ctrl.crash_check()
-            elif name in handlers:
-                if name == "gui_inspect":
-                    args.setdefault("include_raw_trees", False)
-                    args.setdefault("delta", True)
-                    if lean:
-                        args.setdefault("compact_only", True)
-                res = handlers[name](args)
-                if lean and name in ("gui_start", "gui_attach", "gui_click", "gui_type", "gui_key", "gui_window", "gui_menu"):
-                    res = self._strip_verbose_elements(res)
+        with log_context(session_id=sess_name, action=f"mcp:{name}"):
+            if name == "gui_sessions":
+                res = self.manager.list_sessions()
+            elif name == "gui_diff_sessions":
+                res = self.manager.diff_sessions(args)
+            elif name == "gui_prune":
+                res = self.manager.prune(args)
+            elif name == "gui_compare_builds":
+                self.policy.check_action("compare_builds", args)
+                res = compare_builds(
+                    old_exe=str(args["old_exe"]),
+                    new_exe=str(args["new_exe"]),
+                    scenario=str(args["scenario"]),
+                    out_dir=args.get("out_dir") or (self.manager.base_out_dir / f"ab_{int(time.time())}"),
+                    max_diff_ratio=float(args.get("max_diff_ratio", 0.01)),
+                    max_shift_px=int(args.get("max_shift_px", 1)),
+                    min_ssim=float(args.get("min_ssim", 0.97)),
+                    junit_path=args.get("junit_path"),
+                )
             else:
-                raise InvalidArgumentError(f"Unknown MCP tool: {name}", details={"tool": name})
+                allow_create = name in ("gui_start", "gui_attach")
+                ctrl = self.manager.get(sess_name, create=allow_create)
+                handlers = {
+                    "gui_start": ctrl.start,
+                    "gui_attach": ctrl.attach,
+                    "gui_windows": ctrl.list_windows,
+                    "gui_inspect": ctrl.inspect,
+                    "gui_screenshot": ctrl.screenshot,
+                    "gui_crop": ctrl.crop,
+                    "gui_lint": ctrl.lint,
+                    "gui_responsive_audit": ctrl.responsive_audit,
+                    "gui_a11y_audit": ctrl.a11y_audit,
+                    "gui_perf": ctrl.perf_summary,
+                    "gui_approve_baseline": ctrl.approve_baseline,
+                    "gui_click": ctrl.click,
+                    "gui_hover": ctrl.hover,
+                    "gui_type": ctrl.type_text,
+                    "gui_key": ctrl.key,
+                    "gui_scroll": ctrl.scroll,
+                    "gui_drag": ctrl.drag,
+                    "gui_window": ctrl.window,
+                    "gui_menu": ctrl.menu,
+                    "gui_select_option": ctrl.select_option,
+                    "gui_set_checkbox": ctrl.set_checkbox,
+                    "gui_read_table": ctrl.read_table,
+                    "gui_file_dialog": ctrl.file_dialog,
+                    "gui_clipboard": ctrl.clipboard,
+                    "gui_ocr": ctrl.ocr,
+                    "gui_find_image": ctrl.find_image,
+                    "gui_diff": ctrl.diff,
+                    "gui_wait": ctrl.wait,
+                    "gui_assert": ctrl.assert_state,
+                    "gui_query": ctrl.query,
+                    "gui_export_scenario": ctrl.export_scenario,
+                    "gui_stop": ctrl.stop,
+                }
+                if name == "gui_crash_check":
+                    res = ctrl.crash_check()
+                elif name in handlers:
+                    if name == "gui_inspect":
+                        args.setdefault("include_raw_trees", False)
+                        args.setdefault("delta", True)
+                        if lean:
+                            args.setdefault("compact_only", True)
+                    res = handlers[name](args)
+                    if lean and name in ("gui_start", "gui_attach", "gui_click", "gui_type", "gui_key", "gui_window", "gui_menu"):
+                        res = self._strip_verbose_elements(res)
+                else:
+                    raise InvalidArgumentError(f"Unknown MCP tool: {name}", details={"tool": name})
 
         img_block = None
         if include_img:
             img_path = self._extract_preview_image(res)
             if img_path is not None:
-                b64, scale = self._encode_image_for_mcp(img_path, max_w=max_img_w)
+                b64, scale, mime = self._encode_image_for_mcp(img_path, max_w=max_img_w)
                 if scale < 1.0:
                     res["mcp_image_scale"] = scale
-                img_block = {"type": "image", "data": b64, "mimeType": "image/png"}
+                if mime != "image/png":
+                    res["mcp_image_format"] = mime
+                img_block = {"type": "image", "data": b64, "mimeType": mime}
 
         content: list[dict[str, Any]] = [
             {"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}
@@ -815,7 +1053,7 @@ class McpServer:
             if method == "initialize":
                 result: Any = {
                     "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                     "serverInfo": {"name": "win-gui-agent", "version": __version__},
                 }
             elif method == "ping":
@@ -823,9 +1061,24 @@ class McpServer:
             elif method == "tools/list":
                 result = {"tools": TOOLS}
             elif method == "resources/list":
-                result = {"resources": []}
+                result = {"resources": self._list_resources()}
+            elif method == "resources/templates/list":
+                result = {
+                    "resourceTemplates": [
+                        {
+                            "uriTemplate": "wga://session/{name}/{kind}",
+                            "name": "Session Resource",
+                            "description": "Leitura de health, events ou perf para qualquer sessao nomeada.",
+                            "mimeType": "application/json",
+                        }
+                    ]
+                }
+            elif method == "resources/read":
+                result = self._read_resource(str(params.get("uri", "")))
             elif method == "prompts/list":
-                result = {"prompts": []}
+                result = {"prompts": MCP_PROMPTS}
+            elif method == "prompts/get":
+                result = self._get_prompt(str(params.get("name", "")), dict(params.get("arguments") or {}))
             elif method == "tools/call":
                 tname = str(params.get("name", ""))
                 targs = dict(params.get("arguments") or {})

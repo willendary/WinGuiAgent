@@ -149,7 +149,9 @@ class DaemonViewerAndMcpTests(unittest.TestCase):
                 self.assertTrue(bad_resp["result"]["isError"])
 
                 res_list = srv.handle_request({"jsonrpc": "2.0", "id": 5, "method": "resources/list", "params": {}})
-                self.assertEqual(res_list["result"]["resources"], [])
+                uris = {r["uri"] for r in res_list["result"]["resources"]}
+                self.assertIn("wga://sessions", uris)
+                self.assertIn("wga://policy", uris)
             finally:
                 srv.shutdown()
 
