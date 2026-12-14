@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import urllib.error
 import urllib.parse
@@ -18,10 +19,20 @@ from win_gui_agent.runner import run_scenario
 from win_gui_agent.sandboxes import prune_orphans
 
 
-def _post(port: int, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _auth_headers(token: str | None = None, *, is_json: bool = False) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if is_json:
+        headers["Content-Type"] = "application/json"
+    tok = (token if token is not None else os.environ.get("WINGUI_AUTH_TOKEN", "")).strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    return headers
+
+
+def _post(port: int, path: str, payload: dict[str, Any], token: str | None = None) -> dict[str, Any]:
     url = f"http://127.0.0.1:{port}{path}"
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(url, data=data, headers=_auth_headers(token, is_json=True), method="POST")
     try:
         with urllib.request.urlopen(req, timeout=220) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -30,9 +41,10 @@ def _post(port: int, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError(f"HTTP {exc.code} em {path}: {body}") from exc
 
 
-def _get(port: int, path: str) -> dict[str, Any]:
+def _get(port: int, path: str, token: str | None = None) -> dict[str, Any]:
     url = f"http://127.0.0.1:{port}{path}"
-    with urllib.request.urlopen(url, timeout=30) as resp:
+    req = urllib.request.Request(url, headers=_auth_headers(token, is_json=False), method="GET")
+    with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -93,8 +105,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("serve", help="Start multi-session HTTP daemon + Interactive Live Monitor web UI.")
+    sp.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1; non-loopback requires auth token).")
     sp.add_argument("--port", type=int, default=18765)
     sp.add_argument("--out-dir", required=True)
+    sp.add_argument("--auth-token", default=None, help="Optional Bearer token (or set WINGUI_AUTH_TOKEN).")
+    sp.add_argument("--security-mode", choices=["read_only", "test_sandbox", "interactive", "admin"], default=None)
+    sp.add_argument("--max-sessions", type=int, default=None)
+    sp.add_argument("--allowed-write-root", action="append", default=None, help="Extra directory allowed for baseline/export writes.")
 
     sp = sub.add_parser("mcp", help="Start stdio MCP (Model Context Protocol) server for AI agents (37 tools).")
     sp.add_argument("--out-dir", default=None)
@@ -510,7 +527,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "serve":
-        serve(port=args.port, out_dir=args.out_dir)
+        serve(
+            port=args.port,
+            out_dir=args.out_dir,
+            host=args.host,
+            auth_token=args.auth_token,
+            security_mode=args.security_mode,
+            max_sessions=args.max_sessions,
+            allowed_write_roots=args.allowed_write_root,
+        )
         return 0
     if args.cmd == "mcp":
         from win_gui_agent.mcp_server import run_mcp_stdio

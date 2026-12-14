@@ -120,12 +120,25 @@ btnRemote.onclick = () => {
   remoteBar.classList.toggle('show', remoteControl);
 };
 
+let authToken = sessionStorage.getItem('wga_auth_token') || '';
+function authHeaders(extra = {}) {
+  const h = { ...extra };
+  if (authToken) h['Authorization'] = 'Bearer ' + authToken;
+  return h;
+}
+function withTokenQs(url) {
+  return authToken ? (url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(authToken)) : url;
+}
 async function postApi(path, body) {
   const r = await fetch(path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ session: currentSession, ...body }),
   });
+  if (r.status === 401 && !authToken) {
+    const t = prompt('Este servidor exige token Bearer (WINGUI_AUTH_TOKEN):');
+    if (t) { authToken = t.trim(); sessionStorage.setItem('wga_auth_token', authToken); return postApi(path, body); }
+  }
   return r.json();
 }
 
@@ -170,13 +183,13 @@ function refreshFrame() {
   if (!paused && liveMode) {
     const nxt = new Image();
     nxt.onload = () => { img.src = nxt.src; };
-    nxt.src = `/live.jpg?max_w=1080&som=${showSom ? 1 : 0}&session=${encodeURIComponent(currentSession)}&t=${Date.now()}`;
+    nxt.src = withTokenQs(`/live.jpg?max_w=1080&som=${showSom ? 1 : 0}&session=${encodeURIComponent(currentSession)}&t=${Date.now()}`);
   }
 }
 
 async function refreshSessions() {
   try {
-    const r = await fetch('/sessions', { cache: 'no-store' });
+    const r = await fetch('/sessions', { cache: 'no-store', headers: authHeaders() });
     if (!r.ok) return;
     const data = await r.json();
     const names = Object.keys(data.sessions || {});
@@ -195,7 +208,7 @@ async function refreshSessions() {
 
 async function refreshEvents() {
   try {
-    const r = await fetch('/events?session=' + encodeURIComponent(currentSession), { cache: 'no-store' });
+    const r = await fetch('/events?session=' + encodeURIComponent(currentSession), { cache: 'no-store', headers: authHeaders() });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
     const h = data.health || {};
