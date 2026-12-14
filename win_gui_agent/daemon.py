@@ -2,28 +2,24 @@
 """Persistent localhost HTTP daemon and session controller for WinGuiAgent."""
 from __future__ import annotations
 
-import atexit
 from concurrent.futures import Future
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import pathlib
 import queue
 import re
 import shutil
-import signal
 import subprocess
 import threading
 import time
 from typing import Any, Callable
-import urllib.parse
 
 import uiautomation as auto
 
 from win_gui_agent.assertions import evaluate_assertion
 from win_gui_agent.audits import run_a11y_audit, run_responsive_audit
-from win_gui_agent.config import AppProfile, WinGuiSettings
+from win_gui_agent.config import AppProfile
 from win_gui_agent.crash import decode_exit_code, detect_crashes_in_windows, inspect_crashes, inspect_madexcept
 from win_gui_agent.desktop import IsolatedDesktop, WindowsJobObject, get_current_desktop_name
 from win_gui_agent.diagnostics import PerfTracker, check_uipi_mismatch
@@ -35,7 +31,6 @@ from win_gui_agent.errors import (
 )
 from win_gui_agent.security import SecurityPolicy, redact_command, redact_password_regions
 from win_gui_agent.grounding import (
-    click_grounded_element,
     click_grounded_self_healing,
     collect_elements,
     enrich_elements_with_ocr,
@@ -43,7 +38,7 @@ from win_gui_agent.grounding import (
     type_into_grounded_element,
 )
 from win_gui_agent.linter import lint_window_layout
-from win_gui_agent.logging_config import get_logger, log_context
+from win_gui_agent.logging_config import get_logger
 from win_gui_agent.recorder import export_recorded_scenario
 
 _log = get_logger("daemon")
@@ -57,7 +52,7 @@ from win_gui_agent.semantic import (
     set_checkbox as semantic_set_checkbox,
 )
 from win_gui_agent.video import SessionVideoRecorder
-from win_gui_agent.viewer import LIVE_HTML, generate_replay_html
+from win_gui_agent.viewer import generate_replay_html
 from win_gui_agent.vision import (
     compare_images,
     compute_frame_diff_ratio,

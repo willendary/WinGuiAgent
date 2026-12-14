@@ -2,9 +2,7 @@
 """Tests for Issue #5: structured JSON logging, secret scrubbing, clean MCP stdout, and WinGuiSettings precedence."""
 from __future__ import annotations
 
-import io
 import json
-import logging
 import pathlib
 import subprocess
 import sys
@@ -13,7 +11,6 @@ import unittest
 
 from win_gui_agent.config import WinGuiSettings
 from win_gui_agent.logging_config import (
-    JsonLogFormatter,
     configure_logging,
     get_logger,
     log_context,

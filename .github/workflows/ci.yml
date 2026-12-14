@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  static-quality:
+    name: Static Analysis & Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install static tooling
+        run: python -m pip install --upgrade pip ruff mypy bandit
+      - name: Ruff lint
+        run: ruff check win_gui_agent tests
+      - name: Mypy type check (core typed modules)
+        run: >
+          mypy
+          win_gui_agent/errors.py
+          win_gui_agent/models.py
+          win_gui_agent/config.py
+          win_gui_agent/logging_config.py
+          win_gui_agent/security.py
+          win_gui_agent/reporting.py
+      - name: Bandit security scan (high/medium)
+        run: bandit -r win_gui_agent -ll -q --skip B101,B404,B603,B607
+
+  windows-tests:
+    name: Windows Tests (Py ${{ matrix.python-version }})
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install package with GPU & dev extras
+        run: python -m pip install -e ".[gpu,dev]" --no-build-isolation
+      - name: Environment doctor (fast)
+        run: win-gui-agent doctor --json --fast
+      - name: Run deterministic unit & contract tests
+        shell: pwsh
+        run: |
+          pytest -v --junitxml=junit-py${{ matrix.python-version }}.xml `
+            tests/test_errors_and_contracts.py `
+            tests/test_logging_and_config.py `
+            tests/test_security_http.py `
+            tests/test_mcp_contracts.py `
+            tests/test_cli_client.py `
+            tests/test_recorder.py `
+            tests/test_semantic_controls.py `
+            tests/test_capture_cascade.py `
+            tests/test_doctor.py `
+            tests/test_sandboxes.py `
+            tests/test_grounding_and_win32.py `
+            tests/test_vision.py `
+            tests/test_lifecycle_resources.py `
+            tests/test_daemon_viewer_mcp.py `
+            -k "not native_windows_winrt_ocr"
+      - name: Upload JUnit results (7-day retention)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-py${{ matrix.python-version }}
+          path: junit-py${{ matrix.python-version }}.xml
+          retention-days: 7
+
+  build-and-smoke:
+    name: Wheel Build & Clean Install Smoke Test
+    runs-on: windows-latest
+    timeout-minutes: 10
+    needs: [static-quality]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+      - name: Clean venv install & CLI/MCP smoke test
+        shell: pwsh
+        run: |
+          python -m venv .smoke_venv
+          .\.smoke_venv\Scripts\python.exe -m pip install --no-cache-dir (Get-ChildItem dist\*.whl | Select-Object -First 1).FullName
+          .\.smoke_venv\Scripts\win-gui-agent.exe --version
+          .\.smoke_venv\Scripts\wga.exe doctor --json --fast
+          @'
+          import json, subprocess
+          exe = r".\.smoke_venv\Scripts\win-gui-agent-mcp.exe"
+          msgs = [
+              json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+              json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+          ]
+          p = subprocess.run([exe], input="\n".join(msgs) + "\n", capture_output=True, text=True, encoding="utf-8", check=True, timeout=15)
+          lines = [json.loads(x) for x in p.stdout.strip().splitlines() if x.strip()]
+          assert len(lines[1]["result"]["tools"]) == 37, f"Expected 37 tools, got {len(lines[1]['result']['tools'])}"
+          print("MCP SMOKE OK:", lines[0]["result"]["serverInfo"], "tools:", len(lines[1]["result"]["tools"]))
+          '@ | .\.smoke_venv\Scripts\python.exe -
+      - name: Upload build artifacts on failure (7-day retention)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-debug
+          path: dist/
+          retention-days: 7

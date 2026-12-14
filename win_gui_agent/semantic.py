@@ -19,7 +19,6 @@ from win_gui_agent.win32_backend import (
     capture_window_image,
     enum_all_windows,
     get_class_name,
-    get_control_text,
     list_child_controls,
     norm_label,
     type_into,

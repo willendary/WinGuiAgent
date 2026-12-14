@@ -15,7 +15,6 @@ from unittest.mock import patch
 from PIL import Image
 
 from win_gui_agent.config import FirebirdSkyConfig
-from win_gui_agent.daemon import GuiSessionController
 from win_gui_agent.errors import ErrorCode, PathNotAllowedError, PolicyDeniedError
 from win_gui_agent.mcp_server import McpServer
 from win_gui_agent.recorder import get_foreground_focused_hwnd, is_focused_password_control

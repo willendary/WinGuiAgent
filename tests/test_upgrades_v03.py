@@ -8,7 +8,6 @@ import tempfile
 import time
 import unittest
 
-import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from win_gui_agent.desktop import IsolatedDesktop, get_current_desktop_name

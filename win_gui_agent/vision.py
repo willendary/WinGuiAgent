@@ -2,22 +2,11 @@
 """Visual engine: SoM, Grid, Perceptual Diff (SSIM/Anti-Shift/Dynamic Mask), Multi-scale Alpha FFT Matching, Persistent WinRT OCR, Crop & State Delta."""
 from __future__ import annotations
 
-import atexit
-from collections import OrderedDict
-import hashlib
-import json
-import os
 import pathlib
-import queue
-import subprocess
-import tempfile
-import threading
 from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw
-
-from win_gui_agent.win32_backend import norm_label
 
 # ---------------------------------------------------------------------------
 # Color palette by element category for Set-of-Mark (SoM)
