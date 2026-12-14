@@ -6,6 +6,7 @@ import pathlib
 import time
 from typing import Any, TYPE_CHECKING
 
+from win_gui_agent.audits import run_a11y_audit, run_responsive_audit
 from win_gui_agent.crash import detect_crashes_in_windows
 from win_gui_agent.grounding import collect_elements, resolve_element
 from win_gui_agent.linter import lint_window_layout
@@ -42,6 +43,15 @@ def evaluate_assertion(controller: "GuiSessionController", spec: dict[str, Any])
             "Processo alvo encerrou inesperadamente." if not alive else f"Detectados {len(crashes)} erros/crashes."
         )
         return {"passed": passed, "kind": kind, "message": msg, "details": {"alive": alive, "crashes": crashes}}
+
+    if kind == "perf_budget":
+        eval_res = controller.perf.evaluate_budget(spec, current_pids=pids)
+        msg = (
+            "Metricas de recursos dentro do orcamento."
+            if eval_res["passed"]
+            else "Violacoes de performance: " + "; ".join(eval_res["violations"])
+        )
+        return {"passed": eval_res["passed"], "kind": kind, "message": msg, "details": eval_res}
 
     if kind in ("window_exists", "window_gone"):
         cls = spec.get("window_cls") or spec.get("cls")
@@ -248,5 +258,37 @@ def evaluate_assertion(controller: "GuiSessionController", spec: dict[str, Any])
             else f"Problemas de layout: {lres['error_count']} erros, {lres['warning_count']} avisos."
         )
         return {"passed": passed, "kind": kind, "message": msg, "details": {**lres, "diff_png": lres.get("lint_png")}}
+
+    if kind == "responsive_clean":
+        rres = run_responsive_audit(
+            controller,
+            w,
+            viewports=spec.get("viewports"),
+            use_ocr=bool(spec.get("use_ocr", False)),
+            restore_original=bool(spec.get("restore_original", True)),
+        )
+        strict = bool(spec.get("strict", False))
+        passed = (rres["total_errors"] == 0) and (not strict or rres["total_warnings"] == 0)
+        msg = (
+            f"Layout responsivo limpo em {rres['viewports_tested']} resolucoes."
+            if passed
+            else f"Problemas responsivos: {rres['total_errors']} erros, {rres['total_warnings']} avisos."
+        )
+        return {"passed": passed, "kind": kind, "message": msg, "details": rres}
+
+    if kind == "a11y_clean":
+        ares = run_a11y_audit(
+            w,
+            max_tabs=int(spec.get("max_tabs", 25)),
+            check_tab_order=bool(spec.get("check_tab_order", True)),
+        )
+        strict = bool(spec.get("strict", False))
+        passed = (ares["error_count"] == 0) and (not strict or ares["warning_count"] == 0)
+        msg = (
+            f"Acessibilidade OK ({ares['interactive_count']} controles, {ares['unique_tab_stops']} paradas de TAB)."
+            if passed
+            else f"Problemas a11y: {ares['error_count']} erros, {ares['warning_count']} avisos."
+        )
+        return {"passed": passed, "kind": kind, "message": msg, "details": ares}
 
     raise ValueError(f"Tipo de assercao desconhecido: {kind!r}")

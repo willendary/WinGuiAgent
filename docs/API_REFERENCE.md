@@ -1,72 +1,82 @@
-# Referência de API HTTP & Protocolo MCP — WinGuiAgent (v0.3.0)
+# Referência de API HTTP & Protocolo MCP — WinGuiAgent (v1.0.0)
 
 ## 1. Daemon HTTP Local (`win-gui-agent serve`)
 
-Por padrão escuta em `http://127.0.0.1:18765` (configurável via `--port`).
-Todas as rotas `POST` aceitam e retornam JSON (`application/json; charset=utf-8`). Erros retornam HTTP `500` com `{"error": "...", "error_type": "..."}`.
+Escuta por padrão em `http://127.0.0.1:18765` (`--port`).
+Todas as rotas suportam **múltiplas sessões concorrentes** passando `"session": "<nome>"` no body JSON (ou `?session=<nome>` nas rotas `GET`). Quando omitido, usa a sessão `"default"`.
+Erros retornam HTTP `500` com `{"error": "...", "error_type": "..."}`.
 
 ### Endpoints `GET`
 
 | Rota | Query Params | Retorno |
 | :--- | :--- | :--- |
-| `GET /` ou `/index.html` | — | Interface web do **Monitor Visual Ao Vivo** (XSS-safe, toggle SoM, coordenadas no hover). |
-| `GET /health` | — | Estado da sessão: `ok`, `active_pid`, `mode`, `input_mode`, `sandbox`, `desktop`, `recorded_steps`, `out_dir`, `tmp_dir`. |
-| `GET /windows` | `all=0\|1` | Lista de janelas visíveis da sessão ou de todo o desktop. |
-| `GET /events` | — | Snapshot de `health`, `crash_detected`, `mad_except_detected`, `last_click` e array `events`. |
-| `GET /live.jpg` | `max_w=1080`, `som=0\|1` | Frame JPEG composto de todas as janelas visíveis da sessão (com marcador do último clique e caixas SoM opcionais). |
-| `GET /shots/<arquivo>` | — | Serve screenshots PNG/JPG armazenados em `out_dir`. |
+| `GET /` ou `/index.html` | — | **Monitor Visual Ao Vivo Interativo** (seletor de sessão, toggle SoM, controle remoto clique/texto/tecla, botão **Aprovar Baseline**, métricas RAM/GDI/USER e alerta UIPI). |
+| `GET /health` | `session` | Estado da sessão: `ok`, `active_pid`, `mode`, `input_mode`, `sandbox`, `desktop`, `uipi`, `perf`, `video_active`, `recorded_steps`, `out_dir`, `tmp_dir`. |
+| `GET /sessions` | — | Lista todas as sessões ativas no `SessionManager` com seus respectivos `health`. |
+| `GET /windows` | `session`, `all=0\|1` | Lista de janelas visíveis da sessão ou de todo o desktop. |
+| `GET /events` | `session` | Snapshot de `health`, `crash_detected`, `mad_except_detected`, `last_click`, `uipi`, `perf` e array `events`. |
+| `GET /perf` | `session` | Resumo de telemetria de recursos (`ram_mb`, `private_mb`, `gdi_handles`, `user_handles`, `cpu_s`, latência e `warnings`). |
+| `GET /live.jpg` | `session`, `max_w=1080`, `som=0\|1` | Frame JPEG composto de todas as janelas da sessão (com último clique e caixas SoM opcionais). |
+| `GET /shots/<arquivo>` | `session` | Serve screenshots PNG/JPG armazenados no `out_dir` da sessão. |
+| `GET /video/<arquivo>` | `session` | Serve `session.gif` / `session.mp4` gravados no `out_dir` da sessão. |
 
 ### Endpoints `POST`
 
-Seletores comuns de janela aceitos na maioria das rotas: `hwnd`, `window_cls` (ou `cls`), `window_title` (ou `title`).
+Seletores comuns de janela: `hwnd`, `window_cls` (`cls`), `window_title` (`title`).
 Seletores comuns de controle: `ref`, `name`, `automation_id`, `control_type`, `child_hwnd`, `child_idx`.
+Auto-Wait: `timeout_s` (sobrescreve `auto_wait_s` da sessão).
 
 | Rota | Payload Principal | Retorno / Observações |
 | :--- | :--- | :--- |
-| `POST /start` | `exe_path`, `args`, `cwd`, `env`, `profile`, `sandbox`, `source_fdb`, `isolated_desktop`, `input_mode`, `ocr_enrich`, `prefer_gpu`, `wait_s`, `capture`, `annotate`, `grid` | Inicia o executável (opcionalmente em sandbox ou desktop isolado) e retorna snapshot inicial. |
-| `POST /attach` | `pid` \| `process_name` \| `window_cls` \| `window_title`, `input_mode`, `capture`, `annotate`, `grid` | Conecta a um app já aberto sem fechá-lo no `/stop`. |
-| `POST /windows` | `all`, `include_minimized` | Lista janelas visíveis. |
-| `POST /inspect` | `window_cls`, `window_title`, `capture`, `annotate`, `grid`, `grid_step`, `ocr_enrich`, `add_unmatched_ocr`, `delta`, `compact_only`, `include_raw_trees`, `prefer_gpu`, `allow_screen_fallback` | Retorna janelas, `elements`, `elements_compact`, `delta`, `screenshot`, `annotated_screenshot` e `crashes`. |
-| `POST /screenshot` | seletores de janela, `filename`, `annotate`, `grid`, `crop_dwm`, `prefer_gpu`, `allow_screen_fallback` | Captura PNG da janela alvo. |
-| `POST /crop` | seletores de janela, `rect` (`[x1,y1,x2,y2]`) \| `x1/y1/x2/y2` \| `ref` \| `name`, `pad`, `zoom`, `run_ocr`, `lang` | Recorta e amplia a região, com OCR opcional. |
-| `POST /lint` | seletores de janela, `use_ocr`, `check_contrast`, `check_alignment` | Retorna `passed`, `error_count`, `warning_count`, `info_count`, `issues` e `lint_png`. |
-| `POST /click` | seletores de janela + controle \| `x/y` \| `ocr_text` \| `image`, `double`, `right`, `middle`, `input_mode`, `self_heal`, `wait_after`, `capture` | Retorna `detail` contendo `visual_changed`, `visual_diff_ratio`, `healed`, `attempts` e estado pós-clique. |
-| `POST /hover` | seletores de janela + controle \| `x/y`, `input_mode`, `wait_after` | Envia `WM_MOUSEMOVE` ou movimento `SendInput`. |
-| `POST /drag` | seletores de janela, `from_ref`/`to_ref` \| `x1/y1/x2/y2`, `steps`, `duration_s`, `right`, `input_mode` | Executa arrasto interpolado entre dois pontos. |
-| `POST /scroll` | seletores de janela, `delta`, `horizontal`, `ref`/`name`/`x/y`, `input_mode` | Envia `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL`. |
-| `POST /type` | seletores de janela + controle \| `x/y`, `text`, `secret`, `clear`, `mode` (`auto`/`char`/`settext`/`uia`/`sendinput`), `press_enter` | Digita texto mascarando `text_preview: "***"` quando `secret=true`. |
-| `POST /key` | seletores de janela, `ref`/`child_hwnd`, `key` (ex.: `CTRL+SHIFT+S`, `ALT+F4`), `input_mode` | Envia tecla ou acorde de modificadores. |
-| `POST /menu` | seletores de janela, `menu_action` (`list` \| `invoke`), `path` (ex.: `"Arquivo > Salvar"`) | Lista ou invoca item de `HMENU`, popup `#32768` ou UIA `MenuBar`. |
-| `POST /window` | seletores de janela, `window_action` (`move`/`resize`/`bounds`/`maximize`/`minimize`/`restore`/`focus`/`close`), `x`, `y`, `w`, `h` | Gerencia geometria e estado da janela. |
-| `POST /select` | seletores de janela + controle, `option` | Seleciona opção em ComboBox/ListBox. |
-| `POST /checkbox` | seletores de janela + controle, `checked` (`true`/`false`) | Define estado do CheckBox de forma idempotente. |
-| `POST /table` | seletores de janela + controle opcional, `use_ocr_fallback`, `max_rows` | Retorna `source` (`uia`/`ocr`), `headers`, `rows`, `row_count`. |
-| `POST /file-dialog` | `file_path`, `confirm_button` | Preenche e confirma diálogo `#32770` Abrir/Salvar. |
-| `POST /clipboard` | `clipboard_action` (`get` \| `set`), `text` | Lê ou escreve texto Unicode no clipboard do Windows. |
-| `POST /ocr` | seletores de janela \| `image`, `query`, `lang` | Executa WinRT OCR persistente e retorna `text`, `lines`, `words` e `matches`. |
-| `POST /find-image` | seletores de janela, `template`, `threshold`, `max_matches`, `multi_scale`, `scales` | Executa FFT NCC retornando `found`, `best_score`, `alpha_masked`, `matches` (com `scale` e `center_rel`). |
-| `POST /diff` | seletores de janela \| `current`, `baseline`, `max_diff_ratio`, `channel_tolerance`, `max_shift_px`, `min_ssim`, `auto_mask_dynamic`, `ignore_rects`, `out_path` | Retorna `passed`, `diff_ratio`, `ssim`, `changed_regions`, `auto_masked_rects` e `diff_png`. |
-| `POST /wait` | seletores de janela, `gone`, `stable`, `change`, `control_name`, `text`, `threshold`, `stable_duration_s`, `timeout_s`, `poll_s` | Aguarda condição e retorna snapshot. |
-| `POST /assert` | `kind` (`window_exists`, `window_gone`, `control_exists`, `control_text`, `control_enabled`, `text_visible`, `visual_match`, `template_match`, `layout_clean`, `no_crash`) + parâmetros específicos | Retorna `{"passed": bool, "kind": str, "message": str, "details": {...}}`. |
-| `POST /crash` | `{}` | Verifica crashes (`madExcept`, `WerFault.exe`, diálogos de exceção). |
-| `POST /madexcept` | `{}` | Retrocompatível: captura abas `general` e `call stacks` do `madExcept`. |
-| `POST /query` | `sql` | Executa SQL via sandbox com suporte a banco (ex.: `firebird_sky`). |
-| `POST /export-scenario` | `name`, `out_path`, `append_no_crash` | Exporta `recorded_steps` para arquivo JSON executável. |
-| `POST /stop` | `kill_attached`, `shutdown_daemon` | Limpa processo/sandbox/desktop isolado, gera `replay.html` e encerra daemon se `shutdown_daemon=true`. |
+| `POST /start` | `session`, `exe_path`, `args`, `cwd`, `env`, `profile`, `sandbox` (`none`/`tempdir`/`sqlite`/`config_backup`/`firebird_sky`), `sqlite_db`, `config_files`, `config_reg_keys`, `source_fdb`, `isolated_desktop`, `input_mode`, `auto_wait_s`, `ocr_enrich`, `prefer_gpu`, `record_video`, `video_fps`, `wait_s` | Inicia o executável com checagem automática de UIPI, coleta inicial de recursos e snapshot. |
+| `POST /attach` | `session`, `pid` \| `process_name` \| `window_cls` \| `window_title`, `input_mode`, `auto_wait_s`, `record_video` | Conecta a app aberto (sem fechá-lo no `/stop`), inclui diagnóstico UIPI. |
+| `POST /sessions` | `{}` | Lista todas as sessões nomeadas. |
+| `POST /diff-sessions` | `session_a`, `session_b`, `max_diff_ratio`, `max_shift_px`, `min_ssim`, `out_path` | Compara visualmente duas sessões ativas em paralelo com SSIM e 3-painéis PNG. |
+| `POST /compare-builds` | `old_exe`, `new_exe`, `scenario`, `out_dir`, `vars`, `max_diff_ratio`, `min_ssim`, `max_shift_px`, `junit_path` | Executa o mesmo cenário nas duas versões e gera `compare_report.html` + `compare_report.json`. |
+| `POST /windows` | `session`, `all`, `include_minimized` | Lista janelas visíveis. |
+| `POST /inspect` | `session`, seletores, `capture`, `annotate`, `grid`, `grid_step`, `ocr_enrich`, `add_unmatched_ocr`, `delta`, `compact_only`, `include_raw_trees`, `prefer_gpu`, `allow_screen_fallback` | Retorna janelas, `elements`, `elements_compact`, `delta`, `uipi`, `perf`, `screenshot`, `annotated_screenshot` e `crashes`. |
+| `POST /screenshot` | `session`, seletores, `filename`, `annotate`, `grid`, `crop_dwm`, `prefer_gpu`, `allow_screen_fallback` | Captura PNG (com WGC D3D11 real quando `prefer_gpu=true`). |
+| `POST /crop` | `session`, seletores, `rect` \| `x1/y1/x2/y2` \| `ref` \| `name`, `pad`, `zoom`, `run_ocr`, `lang` | Recorta e amplia sub-região com OCR opcional. |
+| `POST /lint` | `session`, seletores, `use_ocr`, `check_contrast`, `check_alignment` | Auditoria visual sem baseline (`passed`, `issues`, `lint_png`). |
+| `POST /responsive-audit` | `session`, seletores, `viewports` (ex.: `[[1024,768],[1280,720]]`), `use_ocr`, `strict`, `settle_s` | Testa layout em múltiplos viewports e restaura geometria original. |
+| `POST /a11y-audit` | `session`, seletores, `check_tab_order`, `max_tabs` | Audita nomes acessíveis, `AutomationId` duplicados, alvos pequenos e *focus traps* via `TAB`. |
+| `POST /perf` | `session` | Amostra e retorna resumo completo de RAM, Private MB, GDI/USER handles, CPU, latência e alertas de vazamento. |
+| `POST /approve-baseline` | `session`, `baseline` (destino), `source` (opcional, padrão última captura) | Promove screenshot atual para baseline aprovado (criando backup/diretório automaticamente). |
+| `POST /click` | `session`, seletores + controle \| `x/y` \| `ocr_text` \| `image`, `double`, `right`, `middle`, `input_mode`, `self_heal`, `timeout_s`, `wait_after`, `capture` | Clique Auto-Wait + self-healing (`visual_changed`, `healed`, `auto_waited_s`). |
+| `POST /hover` | `session`, seletores + controle \| `x/y`, `input_mode`, `wait_after` | Move o cursor sobre o alvo. |
+| `POST /drag` | `session`, `from_ref`/`to_ref` \| `x1/y1/x2/y2`, `steps`, `duration_s`, `right`, `input_mode` | Arrasto interpolado entre dois pontos. |
+| `POST /scroll` | `session`, `delta`, `horizontal`, `ref`/`name`/`x/y`, `input_mode` | Roda do mouse vertical ou horizontal. |
+| `POST /type` | `session`, seletores + controle \| `x/y`, `text`, `secret`, `clear`, `mode`, `press_enter`, `timeout_s` | Digitação com Auto-Wait e máscara `***` quando `secret=true`. |
+| `POST /key` | `session`, `ref`/`child_hwnd`, `key`, `input_mode` | Tecla ou acorde (`CTRL+SHIFT+S`, `ALT+F4`). |
+| `POST /menu` | `session`, `menu_action` (`list` \| `invoke`), `path` | Lista ou aciona menu Win32/UIA. |
+| `POST /window` | `session`, `window_action` (`move`/`resize`/`bounds`/`maximize`/`minimize`/`restore`/`focus`/`close`), `x`, `y`, `w`, `h` | Gerencia geometria e estado da janela. |
+| `POST /select` | `session`, seletores + controle, `option`, `timeout_s` | Seleciona opção em ComboBox/ListBox com Auto-Wait. |
+| `POST /checkbox` | `session`, seletores + controle, `checked`, `timeout_s` | Marca/desmarca CheckBox idempotente com Auto-Wait. |
+| `POST /table` | `session`, seletores, `use_ocr_fallback`, `max_rows` | Extrai cabeçalhos e linhas (UIA + fallback OCR). |
+| `POST /file-dialog` | `session`, `file_path`, `confirm_button` | Preenche e confirma diálogo `#32770`. |
+| `POST /clipboard` | `session`, `clipboard_action` (`get` \| `set`), `text` | Lê/escreve clipboard Unicode. |
+| `POST /ocr` | `session`, seletores \| `image`, `query`, `lang` | WinRT OCR persistente (~50ms). |
+| `POST /find-image` | `session`, `template`, `threshold`, `max_matches`, `multi_scale`, `scales` | FFT NCC multi-escala com alpha mask RGBA. |
+| `POST /diff` | `session`, `baseline`, `max_diff_ratio`, `channel_tolerance`, `max_shift_px`, `min_ssim`, `auto_mask_dynamic`, `ignore_rects`, `out_path` | Diff perceptual SSIM + anti-shift + 3-painéis PNG. |
+| `POST /wait` | `session`, seletores, `gone`, `stable`, `change`, `control_name`, `text`, `threshold`, `stable_duration_s`, `timeout_s`, `poll_s` | Espera inteligente por estado ou estabilidade visual. |
+| `POST /assert` | `session`, `kind` (`window_exists`, `window_gone`, `control_exists`, `control_text`, `control_enabled`, `text_visible`, `visual_match`, `template_match`, `layout_clean`, `responsive_clean`, `a11y_clean`, `perf_budget`, `no_crash`) | Avalia 13 tipos de asserções. |
+| `POST /crash` | `session` | Detecta crashes (`madExcept`, `WerFault.exe`, diálogos de exceção). |
+| `POST /madexcept` | `session` | Retrocompatível: captura abas do `madExcept`. |
+| `POST /query` | `session`, `sql` | Executa SQL via sandbox (`sqlite` ou `firebird_sky`). |
+| `POST /export-scenario` | `session`, `name`, `out_path`, `append_no_crash` | Exporta passos gravados para JSON executável. |
+| `POST /prune` | `max_age_hours`, `dry_run` | Remove pastas temporárias/sandboxes órfãs antigas no `%TEMP%`. |
+| `POST /stop` | `session`, `kill_attached`, `shutdown_daemon` | Limpa processo/sandbox/desktop, finaliza `session.gif`, gera `replay.html` e encerra daemon se solicitado. |
 
 ---
 
 ## 2. Protocolo MCP (`win-gui-agent-mcp`)
 
-- **Transporte:** JSON-RPC 2.0 delimitado por quebra de linha (`\n`) sobre `stdin`/`stdout` em **UTF-8**.
+- **Transporte:** JSON-RPC 2.0 delimitado por `\n` sobre `stdin`/`stdout` em **UTF-8**.
 - **Versão do protocolo:** `2024-11-05`.
 - **Métodos suportados:**
-  - `initialize` → retorna `serverInfo: {"name": "win-gui-agent", "version": "0.3.0"}` e `capabilities: {"tools": {}}`.
-  - `notifications/initialized` → notificação sem resposta.
-  - `ping` → `{}`.
-  - `tools/list` → lista das **29 ferramentas `gui_*`** com seus respectivos `inputSchema`.
-  - `resources/list` → `{"resources": []}`.
-  - `prompts/list` → `{"prompts": []}`.
-  - `tools/call` → executa a ferramenta e retorna `content`:
-    - Bloco 1 (`type: "text"`): payload JSON da resposta (em modo `lean=true`, remove listas verbosas mantendo `elements_compact` e `delta`).
-    - Bloco 2 (`type: "image"`, `mimeType: "image/png"`): imagem PNG em base64 (prioridade: `lint_png` → `diff_png` → `annotated_screenshot` → `screenshot`), redimensionada para `max_image_width=1280` quando necessário (informando `mcp_image_scale` no JSON).
+  - `initialize` → `serverInfo: {"name": "win-gui-agent", "version": "1.0.0"}` e `capabilities: {"tools": {}}`.
+  - `notifications/initialized`, `ping`, `resources/list`, `prompts/list`.
+  - `tools/list` → **37 ferramentas `gui_*`** (todas as operações de sessão aceitam o parâmetro opcional `session`).
+  - `tools/call` → retorna:
+    - Bloco 1 (`type: "text"`): JSON da resposta (em `lean=true`, mantém `elements_compact` e `delta`).
+    - Bloco 2 (`type: "image"`, `mimeType: "image/png"`): imagem em base64 (prioridade: `lint_png` → `diff_png` → `annotated_screenshot` → `screenshot`), redimensionada para `max_image_width=1280` com `mcp_image_scale`.

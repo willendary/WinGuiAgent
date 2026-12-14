@@ -55,6 +55,15 @@ class DaemonViewerAndMcpTests(unittest.TestCase):
                 html_body = resp.read().decode("utf-8")
             self.assertIn("WinGuiAgent", html_body)
             self.assertIn("Caixas SoM", html_body)
+            self.assertIn("Aprovar Baseline", html_body)
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/sessions", timeout=2) as resp:
+                sess = json.loads(resp.read().decode("utf-8"))
+            self.assertIn("default", sess["sessions"])
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/perf", timeout=2) as resp:
+                perf = json.loads(resp.read().decode("utf-8"))
+            self.assertIn("sample_count", perf)
 
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/live.jpg?som=1", timeout=2) as resp:
                 jpg_bytes = resp.read()
@@ -175,8 +184,20 @@ class DaemonViewerAndMcpTests(unittest.TestCase):
             self.assertEqual(len(lines), 3)
             self.assertEqual(lines[0]["id"], 1)
             self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "win-gui-agent")
-            self.assertEqual(lines[0]["result"]["serverInfo"]["version"], "0.3.0")
-            self.assertGreaterEqual(len(lines[1]["result"]["tools"]), 28)
+            self.assertEqual(lines[0]["result"]["serverInfo"]["version"], "1.0.0")
+            self.assertGreaterEqual(len(lines[1]["result"]["tools"]), 37)
+            tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
+            for expected in (
+                "gui_sessions",
+                "gui_diff_sessions",
+                "gui_compare_builds",
+                "gui_responsive_audit",
+                "gui_a11y_audit",
+                "gui_perf",
+                "gui_approve_baseline",
+                "gui_prune",
+            ):
+                self.assertIn(expected, tool_names)
             self.assertEqual(lines[2]["id"], 3)
             self.assertFalse(lines[2]["result"]["isError"])
 

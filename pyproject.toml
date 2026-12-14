@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "win-gui-agent"
-version = "0.3.0"
-description = "Generic AI-first visual testing, Set-of-Mark grounding, and GUI automation driver for any Windows executable."
+version = "1.0.0"
+description = "Generic AI-first visual testing, Set-of-Mark grounding, layout/a11y/responsive auditing, A/B regression & MCP GUI automation platform for Windows."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -19,6 +19,9 @@ dependencies = [
 win-gui-agent = "win_gui_agent.client:main"
 wga = "win_gui_agent.client:main"
 win-gui-agent-mcp = "win_gui_agent.mcp_server:main"
+
+[project.entry-points.pytest11]
+win-gui-agent = "win_gui_agent.pytest_plugin"
 
 [tool.setuptools.packages.find]
 include = ["win_gui_agent*"]

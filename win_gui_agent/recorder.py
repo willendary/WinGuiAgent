@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Session action recorder and declarative JSON test scenario exporter."""
+"""Session action recorder v2 (mouse + keyboard + password masking + F9 visual baseline checkpoint) & scenario exporter."""
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes as wt
 import json
 import pathlib
 import subprocess
@@ -11,9 +12,11 @@ from typing import Any
 
 from win_gui_agent.grounding import collect_elements
 from win_gui_agent.win32_backend import (
+    capture_window_png,
     enum_all_windows,
     get_process_tree_pids,
     get_visual_rect,
+    is_password_control,
     is_pid_alive,
     terminate_process_tree,
 )
@@ -21,7 +24,16 @@ from win_gui_agent.win32_backend import (
 u32 = ctypes.windll.user32
 VK_LBUTTON = 0x01
 VK_RBUTTON = 0x02
+VK_BACK = 0x08
+VK_TAB = 0x09
+VK_RETURN = 0x0D
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12
 VK_ESCAPE = 0x1B
+VK_SPACE = 0x20
+VK_DELETE = 0x2E
+VK_F9 = 0x78
 
 
 class _POINT(ctypes.Structure):
@@ -32,6 +44,19 @@ u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 u32.GetAsyncKeyState.restype = ctypes.c_short
 u32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
 u32.GetCursorPos.restype = ctypes.c_bool
+u32.GetForegroundWindow.argtypes = []
+u32.GetForegroundWindow.restype = wt.HWND
+u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+u32.GetWindowThreadProcessId.restype = wt.DWORD
+u32.GetFocus.argtypes = []
+u32.GetFocus.restype = wt.HWND
+
+_SPECIAL_VKS: dict[int, str] = {
+    VK_RETURN: "ENTER",
+    VK_TAB: "TAB",
+    VK_ESCAPE: "ESC",
+    VK_DELETE: "DELETE",
+}
 
 
 def export_recorded_scenario(
@@ -75,16 +100,29 @@ def export_recorded_scenario(
     return {"scenario": scenario, "step_count": len(clean_steps), "saved_path": saved_str}
 
 
+def _vk_to_char(vk: int, shift_down: bool) -> str | None:
+    if vk == VK_SPACE:
+        return " "
+    if 0x30 <= vk <= 0x39:
+        return chr(vk)
+    if 0x41 <= vk <= 0x5A:
+        return chr(vk) if shift_down else chr(vk).lower()
+    return None
+
+
 def record_human_session(
     exe_path: str,
     out_path: str | pathlib.Path,
     args: list[str] | None = None,
     duration_s: float = 120.0,
-    poll_s: float = 0.05,
+    poll_s: float = 0.04,
     scenario_name: str | None = None,
 ) -> dict[str, Any]:
-    """Launch an executable, watch user mouse clicks inside its windows, and export a JSON scenario."""
+    """Launch exe, record mouse clicks, keyboard typing (auto-masking passwords), and F9 baseline checkpoints."""
     import shutil
+
+    out_p = pathlib.Path(out_path).resolve()
+    baselines_dir = out_p.parent / f"{out_p.stem}_baselines"
 
     exe_cand = pathlib.Path(exe_path)
     exe_str = str(exe_cand.resolve()) if exe_cand.is_file() else (shutil.which(exe_path) or exe_path)
@@ -94,66 +132,163 @@ def record_human_session(
     ]
     time.sleep(1.0)
     t0 = time.time()
-    prev_l = False
-    prev_r = False
+
+    watched_vks = [VK_LBUTTON, VK_RBUTTON, VK_BACK, VK_TAB, VK_RETURN, VK_ESCAPE, VK_SPACE, VK_DELETE, VK_F9]
+    watched_vks.extend(range(0x30, 0x3A))  # 0-9
+    watched_vks.extend(range(0x41, 0x5B))  # A-Z
+    prev_down: dict[int, bool] = {vk: False for vk in watched_vks}
+
+    typed_buf: list[str] = []
+    typed_is_secret = False
+    typed_win_cls = ""
+    checkpoint_seq = 0
+
+    def _flush_typed() -> None:
+        nonlocal typed_buf, typed_is_secret, typed_win_cls
+        if not typed_buf:
+            return
+        steps.append(
+            {
+                "action": "type",
+                "window_cls": typed_win_cls,
+                "text": "***" if typed_is_secret else "".join(typed_buf),
+                "secret": typed_is_secret,
+                "clear": False,
+                "mode": "char",
+            }
+        )
+        typed_buf = []
+        typed_is_secret = False
 
     try:
         while time.time() - t0 < float(duration_s):
             if not is_pid_alive(proc.pid):
                 break
-            if u32.GetAsyncKeyState(VK_ESCAPE) & 0x8000:
-                # Allow stopping recording with Ctrl+Shift+Esc or simple process close
-                pass
-            cur_l = bool(u32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
-            cur_r = bool(u32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
-            clicked_btn = None
-            if cur_l and not prev_l:
-                clicked_btn = "left"
-            elif cur_r and not prev_r:
-                clicked_btn = "right"
-            prev_l, prev_r = cur_l, cur_r
+            pids = get_process_tree_pids(proc.pid)
+            fg_hwnd = int(u32.GetForegroundWindow() or 0)
+            fg_pid = wt.DWORD(0)
+            if fg_hwnd:
+                u32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))
+            fg_belongs = int(fg_pid.value) in pids
 
-            if clicked_btn:
-                pt = _POINT()
-                if u32.GetCursorPos(ctypes.byref(pt)):
-                    pids = get_process_tree_pids(proc.pid)
-                    wins = enum_all_windows(pids=pids)
-                    for w in wins:
-                        vl, vt, vr, vb = get_visual_rect(w["hwnd"])
-                        if vl <= pt.x <= vr and vt <= pt.y <= vb:
-                            rel_x, rel_y = int(pt.x - vl), int(pt.y - vt)
-                            step: dict[str, Any] = {
-                                "action": "click",
-                                "window_cls": w["cls"],
-                                "right": clicked_btn == "right",
-                            }
-                            try:
-                                els, _, _ = collect_elements(w["hwnd"], max_depth=4, max_nodes=100)
-                                hits = [
-                                    e
-                                    for e in els
-                                    if e["rel_rect"][0] <= rel_x <= e["rel_rect"][2]
-                                    and e["rel_rect"][1] <= rel_y <= e["rel_rect"][3]
-                                ]
-                                if hits:
-                                    hits.sort(
-                                        key=lambda e: (e["rel_rect"][2] - e["rel_rect"][0]) * (e["rel_rect"][3] - e["rel_rect"][1])
-                                    )
-                                    best = hits[0]
-                                    if best.get("automation_id"):
-                                        step["automation_id"] = best["automation_id"]
-                                    elif best.get("name"):
-                                        step["name"] = best["name"]
+            shift_down = bool(u32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
+            ctrl_down = bool(u32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
+            alt_down = bool(u32.GetAsyncKeyState(VK_MENU) & 0x8000)
+
+            for vk in watched_vks:
+                down = bool(u32.GetAsyncKeyState(vk) & 0x8000)
+                just_pressed = down and not prev_down[vk]
+                prev_down[vk] = down
+                if not just_pressed:
+                    continue
+
+                # Mouse click recording
+                if vk in (VK_LBUTTON, VK_RBUTTON):
+                    pt = _POINT()
+                    if u32.GetCursorPos(ctypes.byref(pt)):
+                        wins = enum_all_windows(pids=pids)
+                        for w in wins:
+                            vl, vt, vr, vb = get_visual_rect(w["hwnd"])
+                            if vl <= pt.x <= vr and vt <= pt.y <= vb:
+                                _flush_typed()
+                                rel_x, rel_y = int(pt.x - vl), int(pt.y - vt)
+                                step: dict[str, Any] = {
+                                    "action": "click",
+                                    "window_cls": w["cls"],
+                                    "right": vk == VK_RBUTTON,
+                                }
+                                typed_win_cls = w["cls"]
+                                try:
+                                    els, _, _ = collect_elements(w["hwnd"], max_depth=4, max_nodes=100)
+                                    hits = [
+                                        e
+                                        for e in els
+                                        if e["rel_rect"][0] <= rel_x <= e["rel_rect"][2]
+                                        and e["rel_rect"][1] <= rel_y <= e["rel_rect"][3]
+                                    ]
+                                    if hits:
+                                        hits.sort(
+                                            key=lambda e: (e["rel_rect"][2] - e["rel_rect"][0]) * (e["rel_rect"][3] - e["rel_rect"][1])
+                                        )
+                                        best = hits[0]
+                                        if best.get("is_password"):
+                                            typed_is_secret = True
+                                        if best.get("automation_id"):
+                                            step["automation_id"] = best["automation_id"]
+                                        elif best.get("name"):
+                                            step["name"] = best["name"]
+                                        else:
+                                            step["x"], step["y"] = rel_x, rel_y
                                     else:
                                         step["x"], step["y"] = rel_x, rel_y
-                                else:
+                                except Exception:  # noqa: BLE001
                                     step["x"], step["y"] = rel_x, rel_y
-                            except Exception:  # noqa: BLE001
-                                step["x"], step["y"] = rel_x, rel_y
-                            steps.append(step)
-                            break
+                                steps.append(step)
+                                break
+                    continue
+
+                if not fg_belongs:
+                    continue
+
+                # F9 visual baseline checkpoint hotkey
+                if vk == VK_F9:
+                    _flush_typed()
+                    wins = enum_all_windows(pids=pids)
+                    if wins:
+                        checkpoint_seq += 1
+                        baselines_dir.mkdir(parents=True, exist_ok=True)
+                        b_file = baselines_dir / f"checkpoint_{checkpoint_seq:02d}.png"
+                        capture_window_png(wins[0]["hwnd"], b_file, crop_dwm=True)
+                        steps.append(
+                            {
+                                "label": f"Checkpoint visual {checkpoint_seq}",
+                                "action": "assert",
+                                "kind": "visual_match",
+                                "window_cls": wins[0]["cls"],
+                                "baseline": str(b_file),
+                                "max_diff_ratio": 0.01,
+                                "max_shift_px": 1,
+                                "min_ssim": 0.98,
+                            }
+                        )
+                    continue
+
+                # Keyboard chords (CTRL+ / ALT+)
+                if ctrl_down or alt_down:
+                    _flush_typed()
+                    mods = []
+                    if ctrl_down:
+                        mods.append("CTRL")
+                    if alt_down:
+                        mods.append("ALT")
+                    if shift_down:
+                        mods.append("SHIFT")
+                    kname = _SPECIAL_VKS.get(vk) or (_vk_to_char(vk, True) or "").upper()
+                    if kname and kname != " ":
+                        steps.append({"action": "key", "window_cls": typed_win_cls, "key": "+".join([*mods, kname])})
+                    continue
+
+                if vk == VK_BACK:
+                    if typed_buf:
+                        typed_buf.pop()
+                    else:
+                        steps.append({"action": "key", "window_cls": typed_win_cls, "key": "BACK"})
+                    continue
+
+                if vk in _SPECIAL_VKS:
+                    _flush_typed()
+                    steps.append({"action": "key", "window_cls": typed_win_cls, "key": _SPECIAL_VKS[vk]})
+                    continue
+
+                ch = _vk_to_char(vk, shift_down)
+                if ch is not None:
+                    focused = int(u32.GetFocus() or 0)
+                    if focused and is_password_control(focused):
+                        typed_is_secret = True
+                    typed_buf.append(ch)
             time.sleep(poll_s)
     finally:
+        _flush_typed()
         if is_pid_alive(proc.pid):
             terminate_process_tree(get_process_tree_pids(proc.pid))
         try:
@@ -161,5 +296,5 @@ def record_human_session(
         except Exception:  # noqa: BLE001
             pass
 
-    name = scenario_name or pathlib.Path(out_path).stem
-    return export_recorded_scenario(name=name, recorded_steps=steps, out_path=out_path)
+    name = scenario_name or out_p.stem
+    return export_recorded_scenario(name=name, recorded_steps=steps, out_path=out_p)

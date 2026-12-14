@@ -51,38 +51,48 @@ O modo MCP permite que a IA chame ferramentas diretamente e receba os screenshot
 
 > **Diretório de saída do MCP:** por padrão salva em `%TEMP%\win_gui_agent\mcp_sessions\<timestamp>`. Para fixar outro diretório, defina a variável de ambiente `WINGUI_OUT_DIR`.
 
-### Catálogo das 29 Ferramentas MCP
+### Catálogo das 37 Ferramentas MCP
+
+Todas as ferramentas de sessão aceitam o parâmetro opcional `session` (padrão `"default"`), permitindo controlar múltiplas instâncias concorrentes.
 
 | Categoria | Ferramenta | Descrição |
 | :--- | :--- | :--- |
-| **Ciclo de Sessão** | `gui_start` | Inicia qualquer `.exe` (suporta `sandbox`, `isolated_desktop`, `ocr_enrich`, `prefer_gpu`). |
-| | `gui_attach` | Conecta a processo/janela já aberto (sem fechar ao chamar `gui_stop`). |
+| **Ciclo & Multi-Sessão** | `gui_start` | Inicia qualquer `.exe` (`sandbox`, `isolated_desktop`, `auto_wait_s`, `ocr_enrich`, `prefer_gpu`, `record_video`). |
+| | `gui_attach` | Conecta a processo/janela já aberto (sem fechar no `gui_stop`) com checagem UIPI. |
 | | `gui_windows` | Lista janelas visíveis da sessão ou de todo o desktop (`all=true`). |
-| | `gui_stop` | Encerra/desconecta sessão, limpa sandbox/desktop e gera `replay.html`. |
-| **Visão & Inspeção** | `gui_inspect` | Captura SoM (`*_som.png`), lista compacta de refs `[1..N]`, delta de mudanças e fusão OCR opcional. |
-| | `gui_screenshot` | Captura PNG limpo (ou com `annotate`, `grid`, `prefer_gpu`). |
+| | `gui_sessions` | Lista todas as sessões ativas no `SessionManager`. |
+| | `gui_diff_sessions` | Compara visualmente duas sessões ativas em paralelo (`session_a` vs `session_b`) com SSIM e 3-painéis. |
+| | `gui_compare_builds` | Roda um cenário JSON contra `old_exe` vs `new_exe` e gera relatório HTML/JSON/JUnit A/B. |
+| | `gui_stop` | Encerra/desconecta sessão, limpa sandbox/desktop, finaliza `session.gif` e gera `replay.html`. |
+| | `gui_prune` | Remove pastas temporárias/sandboxes órfãs antigas em `%TEMP%`. |
+| **Visão & Inspeção** | `gui_inspect` | Captura SoM (`*_som.png`), refs `[1..N]`, delta de mudanças, fusão OCR, `uipi` e `perf`. |
+| | `gui_screenshot` | Captura PNG limpo (com WGC Direct3D11 ocluída quando `prefer_gpu=true`). |
 | | `gui_crop` | Recorta e amplia (`zoom`) uma área `[x1,y1,x2,y2]` ou controle `ref`, com OCR opcional. |
 | | `gui_ocr` | Extrai texto e bounding boxes via WinRT OCR persistente (~50ms). |
-| | `gui_find_image` | Localiza ícone/template por FFT NCC (suporta `multi_scale` e alpha mask RGBA). |
-| **Interação** | `gui_click` | Clique self-healing por `ref`, `name`, `automation_id`, `ocr_text`, `image` ou `(x, y)`. |
+| | `gui_find_image` | Localiza ícone/template por FFT NCC (`multi_scale` e alpha mask RGBA). |
+| **Interação (Auto-Wait)** | `gui_click` | Clique Auto-Wait (`timeout_s`) + self-healing por `ref`, `name`, `automation_id`, `ocr_text`, `image` ou `(x, y)`. |
 | | `gui_hover` | Move cursor sobre `ref`/`name`/`(x, y)`. |
-| | `gui_type` | Digita texto (`auto`/`char`/`settext`/`uia`/`sendinput`), com `secret=true` mascarado. |
+| | `gui_type` | Digita texto com Auto-Wait (`auto`/`char`/`settext`/`uia`/`sendinput`), `secret=true` mascarado. |
 | | `gui_key` | Envia tecla ou acorde (`ENTER`, `CTRL+S`, `CTRL+SHIFT+S`, `ALT+F4`, `SHIFT+TAB`). |
-| | `gui_scroll` | Roda do mouse vertical ou horizontal (`delta` positivo = cima/direita, negativo = baixo/esquerda). |
+| | `gui_scroll` | Roda do mouse vertical ou horizontal. |
 | | `gui_drag` | Arrasta entre `(x1,y1)->(x2,y2)` ou `from_ref->to_ref`. |
 | | `gui_menu` | Lista ou aciona itens de `MainMenu`, popup `#32768` ou UIA `MenuBar`. |
 | | `gui_window` | `resize`, `move`, `bounds`, `maximize`, `minimize`, `restore`, `focus`, `close`. |
-| **Semântica** | `gui_select_option` | Seleciona item em ComboBox ou ListBox por texto. |
-| | `gui_set_checkbox` | Marca/desmarca CheckBox de forma idempotente. |
+| **Semântica** | `gui_select_option` | Seleciona item em ComboBox/ListBox com Auto-Wait. |
+| | `gui_set_checkbox` | Marca/desmarca CheckBox de forma idempotente com Auto-Wait. |
 | | `gui_read_table` | Extrai cabeçalhos e linhas de grids/tabelas (UIA + fallback OCR). |
 | | `gui_file_dialog` | Preenche e confirma diálogos padrão `#32770` (Abrir/Salvar arquivo). |
 | | `gui_clipboard` | Lê (`get`) ou escreve (`set`) texto Unicode na área de transferência. |
-| **QA & Validação** | `gui_wait` | Espera janela abrir/fechar (`gone`), controle/texto aparecer, ou tela estabilizar (`stable`)/mudar (`change`). |
+| **QA, Auditorias & Perf** | `gui_wait` | Espera janela abrir/fechar (`gone`), controle/texto aparecer, ou tela estabilizar (`stable`)/mudar (`change`). |
 | | `gui_diff` | Compara visualmente vs baseline (SSIM, `max_shift_px`, `auto_mask_dynamic`, 3-painéis PNG). |
-| | `gui_lint` | Linter visual de layout (sobreposição, corte, truncamento, contraste, alinhamento). |
-| | `gui_assert` | Avalia 10 tipos de asserções funcionais, de layout e visuais. |
+| | `gui_approve_baseline` | Promove o screenshot atual da sessão como baseline oficial aprovado. |
+| | `gui_lint` | Linter visual de layout (sobreposição, corte, truncamento, contraste WCAG, alinhamento). |
+| | `gui_responsive_audit` | Testa layout em múltiplos viewports (`1024x768`, `1280x720`, ...) e restaura geometria original. |
+| | `gui_a11y_audit` | Audita acessibilidade (nomes ausentes, `AutomationId` duplicados, alvos pequenos e *focus traps* via `TAB`). |
+| | `gui_perf` | Telemetria de RAM, Private MB, GDI/USER handles, CPU, latência e alertas de vazamento. |
+| | `gui_assert` | Avalia 13 tipos de asserções (incluindo `layout_clean`, `responsive_clean`, `a11y_clean` e `perf_budget`). |
 | | `gui_crash_check` | Detecta crashes, `WerFault.exe`, diálogos de erro e Delphi `madExcept`. |
-| **Banco & Export** | `gui_query` | Executa SQL na cópia descartável (quando usando sandbox `firebird_sky`). |
+| **Banco & Export** | `gui_query` | Executa SQL no sandbox (`sqlite` ou `firebird_sky`). |
 | | `gui_export_scenario` | Exporta passos gravados da sessão atual para JSON executável. |
 
 ---
@@ -93,7 +103,7 @@ Suba o daemon em um terminal (ou em background):
 ```powershell
 win-gui-agent serve --port 18765 --out-dir .\runs\minha_sessao
 ```
-Abra **`http://127.0.0.1:18765/`** no navegador (ou `msedge --app=http://127.0.0.1:18765 --window-size=800,520`) para acompanhar ao vivo com botão **Caixas SoM** e leitura de coordenadas `(x, y)` no cursor.
+Abra **`http://127.0.0.1:18765/`** no navegador (ou `msedge --app=http://127.0.0.1:18765 --window-size=900,600`) para acompanhar ao vivo com seletor de sessão, **Caixas SoM**, **Controle Remoto** (clique na imagem, envio de texto e atalhos), botão **Aprovar Baseline**, métricas em tempo real de **RAM/GDI/USER** e alerta de **UIPI**.
 
 ### Principais Comandos CLI
 
@@ -101,12 +111,24 @@ Abra **`http://127.0.0.1:18765/`** no navegador (ou `msedge --app=http://127.0.0
 # Descobrir janelas abertas no desktop
 wga windows --all
 
-# Iniciar executável genérico (ou com desktop Win32 isolado)
-wga start --exe "C:\App\MeuSistema.exe" --wait 2 --ocr-enrich
+# Iniciar executável com Auto-Wait (5s), vídeo GIF contínuo ou desktop Win32 isolado
+wga start --exe "C:\App\MeuSistema.exe" --auto-wait 5 --record-video --ocr-enrich
 wga start --exe "C:\App\MeuSistema.exe" --isolated-desktop
 
-# Iniciar com pasta temporária isolada + APPDATA isolado
+# Sandboxes plugáveis (tempdir, sqlite com SQL nativo, config_backup atômico)
 wga start --exe "C:\App\MeuSistema.exe" --sandbox tempdir --seed-file ".\config.ini" --isolate-appdata
+wga start --exe "C:\App\MeuSistema.exe" --sandbox sqlite --sqlite-db ".\dados.db"
+wga query --sql "SELECT COUNT(*) FROM clientes"
+wga start --exe "C:\App\MeuSistema.exe" --sandbox config_backup --config-file ".\app.ini" --config-reg-key "Software\MeuApp"
+
+# Multi-sessão paralela (duas versões abertas ao mesmo tempo + diff ao vivo)
+wga --session v1 start --exe ".\v1\App.exe"
+wga --session v2 start --exe ".\v2\App.exe"
+wga sessions
+wga diff-sessions --a v1 --b v2 --min-ssim 0.98
+
+# Comparador A/B completo (roda o mesmo cenário nas duas builds e gera HTML + JUnit)
+wga compare-builds --old ".\v1\App.exe" --new ".\v2\App.exe" --scenario ".\smoke.json" --out-dir ".\runs\ab" --junit ".\runs\ab\junit.xml"
 
 # Conectar em aplicativo já aberto
 wga attach --process notepad.exe
@@ -118,26 +140,29 @@ wga inspect --compact --grid --ocr-enrich --delta
 # Lupa / zoom em um controle específico + OCR local
 wga crop --ref 6 --zoom 2.0 --ocr
 
-# Auditar qualidade visual do layout (sem baseline)
+# Auditorias sem baseline: Layout Linter, Responsivo Multi-Viewport, Acessibilidade/Tab-Order e Performance
 wga lint --ocr
+wga responsive-audit --viewports 1024x768,1280x720,1600x900
+wga a11y-audit --max-tabs 30
+wga perf
 
-# Cliques (self-healing ativado por padrão)
-wga click --ref 4
-wga click --name "Salvar"
+# Cliques (Auto-Wait + self-healing ativado por padrão)
+wga click --ref 4 --timeout 5
+wga click --name "Salvar" --timeout 5
 wga click --automation-id "btnConfirmar"
-wga click --ocr-text "Confirmar"
+wga click --ocr-text "Confirmar" --timeout 5
 wga click --image ".\icons\save.png" --threshold 0.85
 wga click --x 240 --y 120 --double
 wga click --ref 8 --right
 
 # Digitação e atalhos
-wga type --ref 2 --text "Cliente Exemplo"
+wga type --ref 2 --text "Cliente Exemplo" --timeout 5
 wga type --ref 3 --text "MinhaSenha" --secret --enter
 wga key --key "CTRL+SHIFT+S"
 wga key --key "ALT+F4"
 
 # Controles semânticos e diálogos
-wga select --ref 5 --option "Ativo"
+wga select --ref 5 --option "Ativo" --timeout 5
 wga checkbox --name "Aceitar termos"
 wga checkbox --name "Modo debug" --unchecked
 wga table --ref 9 --max-rows 50
@@ -159,18 +184,23 @@ wga wait --cls "#32770" --gone --timeout 10
 wga wait --stable --stable-duration 0.6 --timeout 10
 wga wait --change --timeout 10
 
-# Visual Diff perceptual & Template Matching multi-escala
+# Visual Diff perceptual, Aprovação de Baseline & Template Matching multi-escala
 wga diff --baseline ".\baselines\tela.png" --max-diff 0.01 --max-shift 1 --min-ssim 0.98 --auto-mask-dynamic
+wga approve-baseline --baseline ".\baselines\tela.png"
 wga find-image --template ".\icons\logo.png" --multi-scale --threshold 0.85
 
 # Asserções (exit code 0 = PASS, 2 = FAIL)
 wga assert --kind text_visible --text "Salvo com sucesso"
 wga assert --kind layout_clean --use-ocr --strict
+wga assert --kind responsive_clean --viewports 1024x768,1280x720
+wga assert --kind a11y_clean
+wga assert --kind perf_budget --max-ram-mb 400 --max-gdi-handles 500 --max-user-handles 300
 wga assert --kind visual_match --baseline ".\baselines\tela.png" --max-shift 1 --min-ssim 0.98
 wga assert --kind no_crash
 
-# Exportar sessão atual como cenário JSON e encerrar
+# Exportar sessão atual como cenário JSON, limpar órfãos e encerrar
 wga export-scenario --name regressao_cadastro --out ".\tests\regressao_cadastro.json"
+wga prune --max-age-hours 24
 wga stop --shutdown
 ```
 
@@ -180,10 +210,10 @@ wga stop --shutdown
 
 ### Executando um Cenário (`run`)
 ```powershell
-wga run .\examples\notepad_smoke.json --out-dir .\runs\ci_01 --var SAMPLE_TEXT="Valor customizado"
+wga run .\examples\notepad_smoke.json --out-dir .\runs\ci_01 --var SAMPLE_TEXT="Valor customizado" --junit .\runs\ci_01\junit.xml --gif
 ```
 - Variáveis `${MINHA_VAR}` são resolvidas a partir de `--var`, da chave `"vars"` no JSON ou de variáveis de ambiente do SO (ideal para nunca salvar senhas no repositório).
-- Ao final, gera `report.json` (resumo completo com tempos e pass/fail por etapa) e `replay.html` interativo.
+- Ao final, gera `report.json` (com telemetria de RAM/GDI/USER e pass/fail por etapa), `replay.html` interativo, `session.gif` (com `--gif`) e `junit.xml` (com `--junit`, pronto para GitHub Actions / Azure DevOps / GitLab CI).
 - Código de saída: `0` se todas as etapas/asserções passarem, `2` se houver falha.
 
 ### Exemplo Completo de Cenário JSON
@@ -217,11 +247,27 @@ wga run .\examples\notepad_smoke.json --out-dir .\runs\ci_01 --var SAMPLE_TEXT="
 }
 ```
 
-### Gravando Ações Humanas (`record`)
+### Gravando Ações Humanas v2 (`record`)
 ```powershell
 wga record --exe "C:\App\MeuApp.exe" --out ".\meu_cenario.json" --duration 120
 ```
-Interaja normalmente com o aplicativo e feche-o quando terminar — o gravador identifica automaticamente os controles clicados (`automation_id`, `name` ou coordenadas relativas) e gera o JSON pronto para rodar com `wga run`.
+Interaja normalmente com o aplicativo (mouse **e** teclado) e feche-o quando terminar:
+- Detecta automaticamente controles clicados (`automation_id`, `name` ou coordenadas relativas) e texto digitado/atalhos (`CTRL+S`, `ENTER`, `TAB`, etc.).
+- **Proteção automática de senhas:** campos com `ES_PASSWORD` ou `IsPassword` nunca gravam o texto real — emitem `${PASSWORD_1}` com `"secret": true`.
+- **Checkpoint Visual (`F9`):** pressione `F9` a qualquer momento durante a gravação para salvar um screenshot baseline e injetar automaticamente uma asserção `visual_match` no cenário gerado.
+
+### Integração com `pytest` e `unittest` (`pytest_plugin`)
+O pacote registra automaticamente o plugin `pytest11` (`gui_agent` fixture):
+```python
+def test_login_and_layout(gui_agent):
+    gui_agent.start(exe_path=r"C:\App\MeuApp.exe", auto_wait_s=5.0)
+    gui_agent.type(text="admin", name="Usuario")
+    gui_agent.click(name="Entrar")
+    gui_agent.assert_layout()
+    gui_agent.assert_perf(max_ram_mb=300, max_gdi_handles=400)
+    gui_agent.assert_no_crash()
+```
+Para suites em `unittest`, herde de `win_gui_agent.pytest_plugin.GuiTestCase` (que disponibiliza `self.gui` com `tearDown` automático).
 
 ---
 
@@ -239,12 +285,12 @@ Interaja normalmente com o aplicativo e feche-o quando terminar — o gravador i
 
 ## 6. Troubleshooting
 
-- **Screenshot veio totalmente preto (app GPU/DirectX/Electron):**
-  Passe `--prefer-gpu` ou `--screen-fallback` (usa `mss` / DWM GPU capture).
+- **Screenshot veio totalmente preto (app GPU/DirectX/Electron) ou janela está atrás de outra:**
+  Passe `--prefer-gpu` (ativa **WGC Direct3D11 real** via `IGraphicsCaptureItemInterop`, que captura a janela diretamente da GPU mesmo ocluída) ou `--screen-fallback`.
 - **Clique retornou `visual_changed: false`:**
   Verifique o campo `attempts` no retorno. Se o framework ignorar mensagens em background (ex.: Tkinter/Qt consultando `GetCursorPos`), tente `--input-mode foreground` ou lance com `--isolated-desktop`.
 - **Erro `Access Denied` ou janela não responde a mensagens (UIPI / UAC):**
-  Se o executável alvo rodar como **Administrador**, o Windows bloqueia automação originada de um processo não elevado. Execute o terminal/daemon com o mesmo nível de privilégio.
+  O campo `uipi` no retorno de `start`/`attach`/`inspect` sinaliza `uipi_blocked: true` automaticamente quando o executável alvo está elevado como Administrador e o agente não está. Execute o terminal/daemon com o mesmo nível de privilégio.
 - **OCR não reconhece idioma ou acentos:**
   Verifique os pacotes de idioma WinRT instalados no Windows (`pt-BR`, `en-US`) ou informe `--lang pt-BR` / `--lang en-US`.
 - **Falso positivo no Visual Diff por cursor piscando ou relógio:**

@@ -1,36 +1,38 @@
 # WinGuiAgent
 
-**Motor genérico de testes visuais, auditoria de layout e automação GUI para IA em qualquer executável Windows** (Win32, Delphi/VCL, WPF, WinForms, WinUI 3, Qt, Electron/Chromium, Tkinter, jogos/canvas).
+**Motor genérico de testes visuais, auditoria de layout/acessibilidade, performance e automação GUI para IA em qualquer executável Windows** (Win32, Delphi/VCL, WPF, WinForms, WinUI 3, Qt, Electron/Chromium, Tkinter, jogos/canvas).
 
-[![Version](https://img.shields.io/badge/version-0.3.0-blue)](#)
+[![Version](https://img.shields.io/badge/version-1.0.0-brightgreen)](#)
 [![Python](https://img.shields.io/badge/python-3.11%2B-green)](#)
+[![MCP Tools](https://img.shields.io/badge/MCP%20tools-37-blue)](#)
 [![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
 ---
 
 ## Documentação Completa
 
-- **[Guia Completo de Uso (`docs/USAGE.md`)](docs/USAGE.md)** — todos os comandos CLI, cenários JSON, gravador de sessões, integração MCP (Antigravity/OpenCode/Cursor), sandboxes, matriz por tecnologia e troubleshooting.
-- **[Arquitetura Técnica (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — internals do backend Win32/UIA, Desktop Isolado (`CreateDesktopW`), captura WGC/GPU, OCR persistente, SSIM/anti-shift, FFT multi-escala/alpha, Visual Linter e guia de extensibilidade.
-- **[Referência de API HTTP & MCP (`docs/API_REFERENCE.md`)](docs/API_REFERENCE.md)** — contrato completo dos endpoints REST do daemon e das 29 ferramentas MCP JSON-RPC 2.0.
+- **[Guia Completo de Uso (`docs/USAGE.md`)](docs/USAGE.md)** — CLI interativa, multi-sessões, comparador A/B de builds, cenários JSON, gravador v2, `pytest` plugin, integração MCP (Antigravity/OpenCode/Cursor), sandboxes e troubleshooting.
+- **[Arquitetura Técnica (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — internals do backend Win32/UIA, Auto-Wait, captura Direct3D11 WGC ocluída, Desktop Isolado, diagnósticos UIPI/RAM/GDI, OCR persistente, SSIM/anti-shift, FFT multi-escala/alpha, Visual/Responsive/A11y Auditors e extensibilidade.
+- **[Referência de API HTTP & MCP (`docs/API_REFERENCE.md`)](docs/API_REFERENCE.md)** — contrato completo dos endpoints REST do daemon multi-sessão e das 37 ferramentas MCP JSON-RPC 2.0.
 
 ---
 
-## Principais Capacidades (v0.3.0)
+## Principais Capacidades (v1.0.0)
 
-- **Universal para Qualquer `.exe`:** `start`, `attach` (desconecta sem fechar o app do usuário), árvore completa de processos e **Desktop Windows Isolado** (`--isolated-desktop` via `CreateDesktopW`).
-- **Set-of-Mark (SoM) + Fusão OCR + Modo Delta Econômico:** unifica controles Win32 + UIA com rótulos de OCR nativo para botões owner-drawn, gera `*_som.png` + `--grid`, e envia delta + imagens redimensionadas no MCP para economizar tokens.
-- **Cliques Auto-Adaptativos (*Self-Healing*):** verifica visualmente antes/depois cada ação; se nada mudar, aciona fallbacks automáticos (UIA Pattern ↔ Win32 `PostMessageW` ↔ `BM_CLICK`) e reporta `visual_changed` + `healed`.
-- **OCR Nativo Persistente (10× mais rápido):** worker WinRT em pipe (`pt-BR`/`en-US`) com cache SHA-1 (~50ms quente), sem instalar Tesseract.
-- **Captura Multi-Estratégia + GPU/WGC:** `PW_RENDERFULLCONTENT` → `PrintWindow(0)` → `WM_PRINT` → `mss`/WGC GPU → `BitBlt`, com DPI Per-Monitor V2 e recorte automático de sombra DWM.
-- **Regressão Visual Perceptual:** `SSIM`, tolerância a micro-shift (`--max-shift`), máscara automática de áreas dinâmicas (`--auto-mask-dynamic`, ex.: relógio/cursor piscando), `--ignore-rect` e imagem 3-painéis (`Baseline | Atual | Heatmap`).
-- **Template Matching Multi-Escala com Alpha Mask:** NCC exata via FFT 2D (`--multi-scale` 0.75×–1.5×) invariante a DPI e com suporte a transparência RGBA.
-- **Visual Layout Linter (`lint` / `layout_clean`):** QA visual automático sem baseline — detecta **sobreposição de controles**, **elementos cortados fora da janela**, **truncamento de texto**, **baixo contraste WCAG**, **alvos pequenos** e **desalinhamento**.
-- **Lupa / Zoom (`crop` / `gui_crop`):** recorta e amplia sub-regiões ou controles específicos com OCR opcional.
-- **Controles Semânticos & Diálogos Padrão:** `select` (ComboBox/ListBox), `checkbox` (idempotente), `table` (UIA + fallback de agrupamento OCR para grids owner-drawn), `file-dialog` (`#32770` Abrir/Salvar) e `clipboard`.
-- **Gravador & Exportador de Cenários (`record` / `export-scenario` / `run`):** grava sessões reais ou interativas em cenários JSON repetíveis com `report.json` e `replay.html`.
-- **Sandboxes Plugáveis:** `none` (padrão), `tempdir` (arquivos seed + `APPDATA` isolado) e `firebird_sky` (cópia descartável `.fdb` + HKCU temporário + `isql` + `gfix`).
-- **29 Ferramentas MCP Nativas (`win-gui-agent-mcp`):** pronto para Antigravity, OpenCode, Claude Code e Cursor.
+- **Playwright-style Auto-Wait (`--auto-wait` / `--timeout`):** `click`, `type`, `select` e `checkbox` aguardam automaticamente janelas, controles (incluindo `ocr_text` e `image`) e estado habilitado (`enabled=True`) sem precisar de `sleep` manual.
+- **Captura GPU/WGC Real Ocluída (Direct3D11):** captura janelas DirectX/OpenGL/Vulkan/Electron/WebView2 **mesmo atrás de outras janelas** via `IGraphicsCaptureItemInterop::CreateForWindow` + `Direct3D11CaptureFramePool`, com fallback automático `PrintWindow` / `WM_PRINT` / `mss` / `BitBlt` e DPI Per-Monitor V2.
+- **Universal + Desktop Isolado + Multi-Sessão:** `start`, `attach` (sem fechar o app do usuário), `CreateDesktopW` (`--isolated-desktop`), múltiplas sessões paralelas nomeadas (`--session v1` vs `--session v2` + `diff-sessions`) e comparador automático de builds **A/B (`compare-builds`)** com relatório HTML lado a lado e JUnit XML.
+- **Telemetria de Recursos & Diagnóstico UAC/UIPI:** monitora **RAM (Working Set / Private MB)**, **GDI handles**, **USER handles**, CPU e latência por passo, dispara alertas de vazamento e asserção `perf_budget`, além de detectar automaticamente incompatibilidade de elevação UAC/UIPI (`TokenElevation`).
+- **Set-of-Mark (SoM) + Fusão OCR + Self-Healing Clicks:** unifica Win32 + UIA + OCR nativo WinRT persistente (~50ms quente), envia delta + imagens redimensionadas no MCP e verifica visualmente antes/depois cada clique com fallbacks automáticos.
+- **Auditoria Completa sem Baseline:**
+  - **Visual Layout Linter (`lint` / `layout_clean`):** sobreposição, corte fora da janela, truncamento de texto, contraste WCAG, alvos pequenos e desalinhamento.
+  - **Auditoria Responsiva Multi-Resolução (`responsive-audit` / `responsive_clean`):** redimensiona por vários viewports (`1024x768`, `1280x720`, `1920x1080`), roda o linter em cada um e restaura o tamanho original.
+  - **Auditoria de Acessibilidade & Tab-Order (`a11y-audit` / `a11y_clean`):** detecta controles sem `Name`, `AutomationId` duplicados, alvos pequenos e **focus traps** navegando via `TAB`.
+- **Regressão Visual Perceptual & Template Matching:** `SSIM`, `--max-shift`, `--auto-mask-dynamic`, 3-painéis (`Baseline | Atual | Heatmap`), `approve-baseline` (CLI/MCP/Monitor Ao Vivo), Lupa `crop` e FFT 2D multi-escala com alpha mask RGBA.
+- **Gravador v2 + Monitor Ao Vivo Interativo + Vídeo GIF/MP4:** grava cliques + teclado com mascaramento automático de senhas (`ES_PASSWORD`/`IsPassword`) e checkpoint de baseline em `F9`; Monitor Ao Vivo com **controle remoto** (clique/digitação/atalhos), botão **Aprovar Baseline**, painel de RAM/GDI/USER e vídeo animado `session.gif` (ou `.mp4` com `ffmpeg`).
+- **CI/CD & `pytest` Plugin:** exporta **JUnit XML** (`--junit`), registra plugin nativo `pytest11` (`gui_agent` fixture + `GuiTestClient` + `GuiTestCase`).
+- **5 Sandboxes Plugáveis + Faxina de Órfãos (`prune`):** `none`, `tempdir`, `sqlite` (clona DB + WAL/SHM + `query` SQL), `config_backup` (backup/restore atômico de `.ini`/`.json`/chaves HKCU) e `firebird_sky`.
+- **37 Ferramentas MCP Nativas (`win-gui-agent-mcp`):** pronto para Antigravity, OpenCode, Claude Code e Cursor.
 
 ---
 
@@ -47,28 +49,36 @@ win-gui-agent --version
 
 ## Início Rápido
 
-### 1. Modo Interativo (CLI + Monitor Ao Vivo em `http://127.0.0.1:18765/`)
+### 1. Modo Interativo + Monitor Ao Vivo (`http://127.0.0.1:18765/`)
 ```powershell
 win-gui-agent serve --port 18765 --out-dir .\runs\demo
-win-gui-agent start --exe notepad.exe --ocr-enrich
+win-gui-agent start --exe notepad.exe --auto-wait 5 --record-video
 win-gui-agent inspect --compact --delta --grid
 win-gui-agent lint --ocr
-win-gui-agent crop --ref 2 --zoom 2.0 --ocr
-win-gui-agent diff --baseline .\baselines\home.png --max-shift 1 --min-ssim 0.98 --auto-mask-dynamic
-win-gui-agent export-scenario --name meu_fluxo --out .\meu_fluxo.json
+win-gui-agent responsive-audit --viewports 1024x768,1280x720
+win-gui-agent a11y-audit --max-tabs 30
+win-gui-agent perf
 win-gui-agent stop --shutdown
 ```
 
-### 2. Cenários Declarativos & Gravação
+### 2. Comparação A/B entre Duas Versões de um `.exe` (CI/CD)
 ```powershell
-# Executar cenário automatizado
-win-gui-agent run .\examples\notepad_smoke.json --out-dir .\runs\notepad_smoke
-
-# Gravar cliques reais e gerar JSON automaticamente
-win-gui-agent record --exe notepad.exe --out .\gravado.json
+win-gui-agent compare-builds --old .\builds\v1\MeuApp.exe --new .\builds\v2\MeuApp.exe --scenario .\tests\smoke.json --out-dir .\runs\ab_v1_v2 --junit .\runs\ab_v1_v2\junit.xml
 ```
 
-### 3. MCP (Antigravity & OpenCode)
+### 3. Cenários, Gravação v2 e `pytest`
+```powershell
+# Executar cenário gerando JUnit XML + GIF animado
+win-gui-agent run .\examples\notepad_smoke.json --out-dir .\runs\ci --junit .\runs\ci\junit.xml --gif
+
+# Gravar mouse + teclado (senhas mascaradas, F9 cria baseline)
+win-gui-agent record --exe .\MeuApp.exe --out .\gravado.json
+
+# Limpar processos/pastas temporárias órfãs
+win-gui-agent prune --max-age-hours 24
+```
+
+### 4. MCP (Antigravity & OpenCode)
 - **Antigravity (`~/.gemini/config/mcp_config.json`):**
 ```json
 {

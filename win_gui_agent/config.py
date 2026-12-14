@@ -48,6 +48,26 @@ class TempDirConfig:
 
 
 @dataclass
+class SqliteSandboxConfig:
+    """Configuration for disposable SQLite database sandbox."""
+
+    source_db: str = ""
+    extra_dbs: list[str] = field(default_factory=list)
+    temp_root: str = ""
+    env_var: str = "WINGUI_SQLITE_DB"
+    pass_db_arg: bool = False
+
+
+@dataclass
+class ConfigBackupConfig:
+    """Configuration for atomic backup/restore sandbox of user config files and HKCU registry keys."""
+
+    files: list[str] = field(default_factory=list)
+    reg_keys: list[str] = field(default_factory=list)
+    temp_root: str = ""
+
+
+@dataclass
 class AppProfile:
     """Generic profile describing how to launch and test any Windows executable."""
 
@@ -56,15 +76,17 @@ class AppProfile:
     args: list[str] = field(default_factory=list)
     cwd: str | None = None
     env: dict[str, str] = field(default_factory=dict)
-    sandbox: str = "none"  # "none" | "tempdir" | "firebird_sky"
+    sandbox: str = "none"  # "none" | "tempdir" | "sqlite" | "config_backup" | "firebird_sky"
     input_mode: str = "auto"  # "auto" | "background" | "uia" | "foreground"
+    auto_wait_s: float = 0.0
     ignore_window_classes: list[str] = field(default_factory=lambda: ["TfmSplash", "prgrAlertWndClass"])
     firebird_sky: FirebirdSkyConfig = field(default_factory=FirebirdSkyConfig)
     tempdir: TempDirConfig = field(default_factory=TempDirConfig)
+    sqlite: SqliteSandboxConfig = field(default_factory=SqliteSandboxConfig)
+    config_backup: ConfigBackupConfig = field(default_factory=ConfigBackupConfig)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AppProfile":
-        # Auto-detect legacy SkyGuiAgent profiles (contain reg_base_key / fb_port / xml_name at top level)
         is_legacy_sky = any(k in data for k in ("reg_base_key", "fb_port", "isql_path", "gfix_path", "extra_dbs"))
         sandbox_kind = str(data.get("sandbox") or ("firebird_sky" if is_legacy_sky else "none"))
 
@@ -105,6 +127,22 @@ class AppProfile:
             env_dir_vars=[str(v) for v in td_raw.get("env_dir_vars", [])],
         )
 
+        sq_raw = data.get("sqlite") if isinstance(data.get("sqlite"), dict) else {}
+        sq_cfg = SqliteSandboxConfig(
+            source_db=str(sq_raw.get("source_db", "")),
+            extra_dbs=[str(p) for p in sq_raw.get("extra_dbs", [])],
+            temp_root=str(sq_raw.get("temp_root", "")),
+            env_var=str(sq_raw.get("env_var", "WINGUI_SQLITE_DB")),
+            pass_db_arg=bool(sq_raw.get("pass_db_arg", False)),
+        )
+
+        cb_raw = data.get("config_backup") if isinstance(data.get("config_backup"), dict) else {}
+        cb_cfg = ConfigBackupConfig(
+            files=[str(p) for p in cb_raw.get("files", [])],
+            reg_keys=[str(k) for k in cb_raw.get("reg_keys", [])],
+            temp_root=str(cb_raw.get("temp_root", "")),
+        )
+
         return cls(
             name=str(data.get("name", "generic")),
             exe_path=str(data.get("exe_path", "")),
@@ -113,11 +151,14 @@ class AppProfile:
             env={str(k): str(v) for k, v in (data.get("env") or {}).items()},
             sandbox=sandbox_kind,
             input_mode=str(data.get("input_mode", "auto")),
+            auto_wait_s=float(data.get("auto_wait_s", 0.0)),
             ignore_window_classes=[
                 str(c) for c in data.get("ignore_window_classes", ["TfmSplash", "prgrAlertWndClass"])
             ],
             firebird_sky=fb_cfg,
             tempdir=td_cfg,
+            sqlite=sq_cfg,
+            config_backup=cb_cfg,
         )
 
     @classmethod

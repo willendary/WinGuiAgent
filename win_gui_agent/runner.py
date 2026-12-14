@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Declarative JSON visual test scenario runner with variable expansion and HTML/JSON reports."""
+"""Declarative JSON visual test scenario runner with variable expansion, perf tracking, GIF, JUnit XML & HTML reports."""
 from __future__ import annotations
 
 import json
@@ -10,6 +10,8 @@ import time
 from typing import Any
 
 from win_gui_agent.daemon import GuiSessionController
+from win_gui_agent.reporting import write_junit_xml
+from win_gui_agent.video import build_gif_from_shots
 
 _VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -28,8 +30,11 @@ def run_scenario(
     scenario: dict[str, Any] | str | pathlib.Path,
     out_dir: str | pathlib.Path | None = None,
     variables: dict[str, str] | None = None,
+    override_exe: str | None = None,
+    junit_path: str | pathlib.Path | None = None,
+    record_gif: bool = False,
 ) -> dict[str, Any]:
-    """Execute a declarative multi-step visual test scenario and emit report.json + replay.html."""
+    """Execute a declarative multi-step visual test scenario and emit report.json, replay.html, optional GIF & JUnit XML."""
     base_dir = pathlib.Path.cwd()
     if isinstance(scenario, (str, pathlib.Path)):
         sc_path = pathlib.Path(scenario).resolve()
@@ -56,6 +61,7 @@ def run_scenario(
 
     steps = _expand_vars(data.get("steps") or [], merged_vars)
     continue_on_error = bool(data.get("continue_on_error", False))
+    want_gif = bool(record_gif or data.get("record_gif", False))
 
     ctrl = GuiSessionController(out_dir=resolved_dir)
     step_results: list[dict[str, Any]] = []
@@ -86,6 +92,10 @@ def run_scenario(
         "find_image": ctrl.find_image,
         "diff": ctrl.diff,
         "lint": ctrl.lint,
+        "responsive_audit": ctrl.responsive_audit,
+        "a11y_audit": ctrl.a11y_audit,
+        "perf": ctrl.perf_summary,
+        "approve_baseline": ctrl.approve_baseline,
         "wait": ctrl.wait,
         "assert": ctrl.assert_state,
         "query": ctrl.query,
@@ -98,6 +108,8 @@ def run_scenario(
             step = dict(raw_step)
             action = str(step.pop("action", "")).strip().lower()
             label = str(step.pop("label", f"step_{idx}_{action}"))
+            if action == "start" and override_exe:
+                step["exe_path"] = override_exe
             step_t0 = time.time()
             try:
                 if action == "sleep":
@@ -109,7 +121,7 @@ def run_scenario(
                     passed = not bool(res.get("detected"))
                 elif action in dispatch:
                     res = dispatch[action](step)
-                    if action in ("assert", "diff", "lint"):
+                    if action in ("assert", "diff", "lint", "responsive_audit", "a11y_audit"):
                         passed = bool(res.get("passed", False))
                     else:
                         passed = True
@@ -146,9 +158,21 @@ def run_scenario(
                 if not continue_on_error:
                     break
     finally:
+        perf_summary = ctrl.perf.summary()
         stop_info = ctrl.stop()
 
-    report = {
+    gif_path = None
+    if want_gif:
+        shots = [
+            ev["screenshot"]
+            for ev in ctrl.events
+            if ev.get("screenshot") and pathlib.Path(ev["screenshot"]).is_file()
+        ]
+        if shots:
+            gp = build_gif_from_shots(shots, resolved_dir / "session.gif")
+            gif_path = str(gp) if gp else None
+
+    report: dict[str, Any] = {
         "name": name,
         "passed": all_passed,
         "total_steps": len(steps),
@@ -158,9 +182,14 @@ def run_scenario(
         "elapsed_s": round(time.time() - t_start, 3),
         "out_dir": str(resolved_dir),
         "replay_html": stop_info.get("replay_html"),
+        "session_gif": gif_path or stop_info.get("session_gif"),
+        "perf": perf_summary,
         "cleanup": stop_info,
         "steps": step_results,
     }
+    if junit_path:
+        report["junit_xml"] = str(write_junit_xml(report, junit_path))
+
     report_path = resolved_dir / "report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     report["report_json"] = str(report_path)

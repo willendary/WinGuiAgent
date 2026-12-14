@@ -10,6 +10,7 @@ import os
 import pathlib
 import queue
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -20,9 +21,11 @@ import urllib.parse
 import uiautomation as auto
 
 from win_gui_agent.assertions import evaluate_assertion
+from win_gui_agent.audits import run_a11y_audit, run_responsive_audit
 from win_gui_agent.config import AppProfile
 from win_gui_agent.crash import detect_crashes_in_windows, inspect_crashes, inspect_madexcept
 from win_gui_agent.desktop import IsolatedDesktop, get_current_desktop_name
+from win_gui_agent.diagnostics import PerfTracker, check_uipi_mismatch
 from win_gui_agent.grounding import (
     click_grounded_element,
     click_grounded_self_healing,
@@ -33,7 +36,7 @@ from win_gui_agent.grounding import (
 )
 from win_gui_agent.linter import lint_window_layout
 from win_gui_agent.recorder import export_recorded_scenario
-from win_gui_agent.sandboxes import NoneSandbox, SandboxProvider, create_sandbox
+from win_gui_agent.sandboxes import NoneSandbox, SandboxProvider, create_sandbox, prune_orphans
 from win_gui_agent.semantic import (
     clipboard_get,
     clipboard_set,
@@ -42,6 +45,7 @@ from win_gui_agent.semantic import (
     select_option as semantic_select_option,
     set_checkbox as semantic_set_checkbox,
 )
+from win_gui_agent.video import SessionVideoRecorder
 from win_gui_agent.viewer import LIVE_HTML, generate_replay_html
 from win_gui_agent.vision import (
     compare_images,
@@ -119,6 +123,9 @@ class GuiSessionController:
         self.worker = _UiWorkerThread()
         self.sandbox: SandboxProvider | None = None
         self.isolated_desktop: IsolatedDesktop | None = None
+        self.video_recorder: SessionVideoRecorder | None = None
+        self.perf = PerfTracker()
+        self.uipi_info: dict[str, Any] = {}
         self.proc: subprocess.Popen | None = None
         self.root_pid: int | None = None
         self.attached: bool = False
@@ -225,6 +232,58 @@ class GuiSessionController:
         self._elements_cache[hwnd] = elements
         return elements
 
+    def _auto_wait_timeout(self, payload: dict[str, Any]) -> float:
+        if payload.get("timeout_s") is not None:
+            return max(0.0, float(payload["timeout_s"]))
+        return max(0.0, float(self.profile.auto_wait_s or 0.0))
+
+    def _select_target_window_with_wait(self, payload: dict[str, Any]) -> tuple[dict[str, Any], float]:
+        timeout_s = self._auto_wait_timeout(payload)
+        t0 = time.time()
+        while True:
+            try:
+                return self._select_target_window(payload), round(time.time() - t0, 3)
+            except Exception as exc:  # noqa: BLE001
+                if time.time() - t0 >= timeout_s:
+                    raise exc
+                time.sleep(0.2)
+
+    def _resolve_window_and_element(
+        self,
+        payload: dict[str, Any],
+        default_control_type: str | None = None,
+        require_enabled: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, Any], str, float]:
+        """Playwright-style Auto-Wait: poll until window & target element exist (and are enabled) within timeout_s."""
+        timeout_s = self._auto_wait_timeout(payload)
+        t0 = time.time()
+        last_err: Exception | None = None
+        attempt = 0
+
+        while True:
+            attempt += 1
+            try:
+                w = self._select_target_window(payload)
+                use_cache = attempt == 1 and payload.get("ref") is not None and w["hwnd"] in self._elements_cache
+                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=not use_cache)
+                el, how = resolve_element(
+                    elements,
+                    ref=payload.get("ref"),
+                    name=payload.get("name"),
+                    automation_id=payload.get("automation_id"),
+                    control_type=payload.get("control_type") or default_control_type,
+                    child_hwnd=payload.get("child_hwnd"),
+                    child_idx=payload.get("child_idx"),
+                )
+                if require_enabled and el.get("enabled") is False:
+                    raise RuntimeError(f"Controle {how} encontrado, mas esta desabilitado (enabled=False).")
+                return w, el, how, round(time.time() - t0, 3)
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                if time.time() - t0 >= timeout_s:
+                    raise last_err
+                time.sleep(0.2)
+
     def health(self) -> dict[str, Any]:
         active = self.root_pid if self._is_target_alive() else None
         srv_prof = getattr(self.sandbox, "server_profile_name", None)
@@ -233,8 +292,11 @@ class GuiSessionController:
             "active_pid": active,
             "mode": "attached" if self.attached else ("launched" if active else "idle"),
             "input_mode": self.profile.input_mode,
+            "auto_wait_s": self.profile.auto_wait_s,
             "sandbox": self.sandbox.kind if self.sandbox else "none",
             "desktop": self.isolated_desktop.full_name if self.isolated_desktop else get_current_desktop_name(),
+            "uipi": self.uipi_info,
+            "perf_latest": self.perf.samples[-1] if self.perf.samples else None,
             "recorded_steps": len(self.recorded_steps),
             "out_dir": str(self.out_dir),
             "server_profile": srv_prof,
@@ -266,15 +328,24 @@ class GuiSessionController:
                 profile.cwd = str(payload["cwd"])
             if payload.get("input_mode"):
                 profile.input_mode = str(payload["input_mode"])
+            if payload.get("auto_wait_s") is not None:
+                profile.auto_wait_s = float(payload["auto_wait_s"])
             if isinstance(payload.get("env"), dict):
                 profile.env.update({str(k): str(v) for k, v in payload["env"].items()})
 
-            # Sandbox selection (generic default = 'none'; passing source_fdb auto-enables 'firebird_sky')
+            # Sandbox selection (generic default = 'none'; explicit flags auto-select matching provider)
             if payload.get("sandbox"):
                 profile.sandbox = str(payload["sandbox"])
             if payload.get("source_fdb"):
                 profile.sandbox = "firebird_sky"
                 profile.firebird_sky.source_fdb = str(payload["source_fdb"])
+            if payload.get("sqlite_db"):
+                profile.sandbox = "sqlite"
+                profile.sqlite.source_db = str(payload["sqlite_db"])
+            if payload.get("config_files") or payload.get("config_reg_keys"):
+                profile.sandbox = "config_backup"
+                profile.config_backup.files = [str(p) for p in payload.get("config_files") or []]
+                profile.config_backup.reg_keys = [str(k) for k in payload.get("config_reg_keys") or []]
             if payload.get("reg_base_key"):
                 profile.firebird_sky.reg_base_key = str(payload["reg_base_key"])
             if payload.get("fb_port"):
@@ -330,6 +401,8 @@ class GuiSessionController:
                 self.proc = subprocess.Popen(cmd, cwd=cwd, env=env)
                 self.root_pid = int(self.proc.pid)
             self.attached = False
+            self.perf.reset()
+            self.uipi_info = check_uipi_mismatch(self.root_pid)
             self._elements_cache.clear()
             self._prev_elements_cache.clear()
             self.recorded_steps.append(
@@ -347,6 +420,24 @@ class GuiSessionController:
             if wait_s > 0:
                 time.sleep(wait_s)
 
+            if payload.get("record_video"):
+                def _cap_vid():
+                    if not self._is_target_alive():
+                        return None
+                    wins_v = enum_all_windows(pids=self._active_pids())
+                    if not wins_v:
+                        return None
+                    _, _, im = capture_window_image(wins_v[0]["hwnd"], crop_dwm=True)
+                    return im
+
+                self.video_recorder = SessionVideoRecorder(
+                    capture_fn=_cap_vid,
+                    out_dir=self.out_dir,
+                    fps=float(payload.get("video_fps", 3.0)),
+                )
+                self.video_recorder.start()
+
+            perf_sample = self.perf.record("start", self._active_pids())
             snap = self._inspect_sync(
                 capture=bool(payload.get("capture", True)),
                 annotate=bool(payload.get("annotate", True)),
@@ -363,6 +454,8 @@ class GuiSessionController:
                 "exe": exe_str,
                 "cmd": cmd,
                 "desktop": desktop_info or {"name": get_current_desktop_name()},
+                "uipi": self.uipi_info,
+                "perf": perf_sample,
                 "sandbox": sb_info,
                 **snap,
             }
@@ -403,13 +496,20 @@ class GuiSessionController:
                 if target_pid is None:
                     raise RuntimeError(f"Nenhuma janela aberta encontrada para cls={cls!r}, title={title!r}.")
 
-            self.profile = AppProfile(input_mode=str(payload.get("input_mode", "auto")))
+            self.profile = AppProfile(
+                input_mode=str(payload.get("input_mode", "auto")),
+                auto_wait_s=float(payload.get("auto_wait_s", 0.0)),
+            )
             self.sandbox = NoneSandbox()
             self.sandbox.prepare()
             self.proc = None
             self.root_pid = target_pid
             self.attached = True
+            self.perf.reset()
+            self.uipi_info = check_uipi_mismatch(self.root_pid)
             self._elements_cache.clear()
+            self._prev_elements_cache.clear()
+            perf_sample = self.perf.record("attach", self._active_pids())
 
             snap = self._inspect_sync(
                 capture=bool(payload.get("capture", True)),
@@ -419,7 +519,7 @@ class GuiSessionController:
                 max_nodes=100,
             )
             self._record_event("attach", f"Conectado ao PID={self.root_pid}", snap=snap)
-            return {"attached": True, "pid": self.root_pid, **snap}
+            return {"attached": True, "pid": self.root_pid, "uipi": self.uipi_info, "perf": perf_sample, **snap}
 
         return self.worker.submit(_do)
 
@@ -599,43 +699,68 @@ class GuiSessionController:
 
     def click(self, payload: dict[str, Any]) -> dict[str, Any]:
         def _do() -> dict[str, Any]:
-            w = self._select_target_window(payload)
             mode = str(payload.get("input_mode") or self.profile.input_mode or "auto")
             double = bool(payload.get("double", False))
             right = bool(payload.get("right", False))
             middle = bool(payload.get("middle", False))
             eff_click_mode = "foreground" if mode == "foreground" else "background"
+            timeout_s = self._auto_wait_timeout(payload)
 
             res: dict[str, Any]
             target_desc: str
+            w: dict[str, Any]
 
-            # 1. Visual OCR click (--ocr-text)
+            # 1. Visual OCR click (--ocr-text) with Auto-Wait
             if payload.get("ocr_text"):
                 q = str(payload["ocr_text"])
-                _, _, img = capture_window_image(w["hwnd"], crop_dwm=True)
-                ocr_res = run_windows_ocr(img, lang=str(payload.get("lang", "auto")))
-                matches = find_text_in_ocr(ocr_res, q)
-                if not matches:
-                    raise RuntimeError(f"Texto OCR {q!r} nao encontrado na janela {w['cls']}.")
-                m = matches[0]
+                t0 = time.time()
+                while True:
+                    try:
+                        w = self._select_target_window(payload)
+                        _, _, img = capture_window_image(w["hwnd"], crop_dwm=True)
+                        ocr_res = run_windows_ocr(img, lang=str(payload.get("lang", "auto")))
+                        matches = find_text_in_ocr(ocr_res, q)
+                        if not matches:
+                            raise RuntimeError(f"Texto OCR {q!r} nao encontrado na janela {w['cls']}.")
+                        m = matches[0]
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        if time.time() - t0 >= timeout_s:
+                            raise exc
+                        time.sleep(0.25)
+                waited_s = round(time.time() - t0, 3)
                 vl, vt, _, _ = get_visual_rect(w["hwnd"])
                 sx, sy = vl + m["center_rel"][0], vt + m["center_rel"][1]
                 res = click_at_screen(w["hwnd"], sx, sy, double=double, right=right, middle=middle, input_mode=eff_click_mode)
                 res["ocr_match"] = m
+                if waited_s > 0.05:
+                    res["auto_waited_s"] = waited_s
                 target_desc = f"ocr:{q!r}"
 
-            # 2. Visual template image click (--image)
+            # 2. Visual template image click (--image) with Auto-Wait
             elif payload.get("image"):
                 tpl = str(payload["image"])
-                _, _, img = capture_window_image(w["hwnd"], crop_dwm=True)
-                found = find_template_in_image(img, tpl, threshold=float(payload.get("threshold", 0.85)))
-                if not found["found"]:
-                    raise RuntimeError(f"Imagem template {tpl!r} nao encontrada (score={found['best_score']}).")
-                m = found["matches"][0]
+                t0 = time.time()
+                while True:
+                    try:
+                        w = self._select_target_window(payload)
+                        _, _, img = capture_window_image(w["hwnd"], crop_dwm=True)
+                        found = find_template_in_image(img, tpl, threshold=float(payload.get("threshold", 0.85)))
+                        if not found["found"]:
+                            raise RuntimeError(f"Imagem template {tpl!r} nao encontrada (score={found['best_score']}).")
+                        m = found["matches"][0]
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        if time.time() - t0 >= timeout_s:
+                            raise exc
+                        time.sleep(0.25)
+                waited_s = round(time.time() - t0, 3)
                 vl, vt, _, _ = get_visual_rect(w["hwnd"])
                 sx, sy = vl + m["center_rel"][0], vt + m["center_rel"][1]
                 res = click_at_screen(w["hwnd"], sx, sy, double=double, right=right, middle=middle, input_mode=eff_click_mode)
                 res["image_match"] = m
+                if waited_s > 0.05:
+                    res["auto_waited_s"] = waited_s
                 target_desc = f"image:{pathlib.Path(tpl).name}"
 
             # 3. Direct relative coordinate click (--x --y)
@@ -648,24 +773,18 @@ class GuiSessionController:
                 and payload.get("child_hwnd") is None
                 and payload.get("child_idx") is None
             ):
+                w, waited_s = self._select_target_window_with_wait(payload)
                 vl, vt, _, _ = get_visual_rect(w["hwnd"])
                 sx, sy = vl + int(payload["x"]), vt + int(payload["y"])
                 res = click_at_screen(w["hwnd"], sx, sy, double=double, right=right, middle=middle, input_mode=eff_click_mode)
+                if waited_s > 0.05:
+                    res["auto_waited_s"] = waited_s
                 target_desc = f"({payload['x']},{payload['y']})"
 
-            # 4. Grounded element click (--ref / --name / --automation-id / --child-idx / --child-hwnd)
+            # 4. Grounded element click with Playwright-style Auto-Wait (--ref / --name / --automation-id / --child-idx / --child-hwnd)
             else:
-                use_cache = payload.get("ref") is not None and w["hwnd"] in self._elements_cache
-                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=not use_cache)
-                el, how = resolve_element(
-                    elements,
-                    ref=payload.get("ref"),
-                    name=payload.get("name"),
-                    automation_id=payload.get("automation_id"),
-                    control_type=payload.get("control_type"),
-                    child_hwnd=payload.get("child_hwnd"),
-                    child_idx=payload.get("child_idx"),
-                )
+                t_click0 = time.perf_counter()
+                w, el, how, waited_s = self._resolve_window_and_element(payload, require_enabled=not right)
                 res = click_grounded_self_healing(
                     w["hwnd"],
                     el,
@@ -677,6 +796,9 @@ class GuiSessionController:
                     input_mode=mode,
                     self_heal=bool(payload.get("self_heal", True)),
                 )
+                if waited_s > 0:
+                    res["auto_waited_s"] = waited_s
+                self.perf.record("click", self._active_pids(), latency_ms=(time.perf_counter() - t_click0) * 1000.0)
                 target_desc = how
 
             rec_step: dict[str, Any] = {"action": "click", "window_cls": w["cls"]}
@@ -820,30 +942,23 @@ class GuiSessionController:
 
     def type_text(self, payload: dict[str, Any]) -> dict[str, Any]:
         def _do() -> dict[str, Any]:
-            w = self._select_target_window(payload)
             text = str(payload.get("text", ""))
             secret = bool(payload.get("secret", False))
             mode = str(payload.get("mode", "auto"))
 
             el = None
             how = ""
+            waited_s = 0.0
             has_selector = any(
                 payload.get(k) is not None
                 for k in ("ref", "name", "automation_id", "control_type", "child_hwnd", "child_idx")
             )
             if has_selector:
-                use_cache = payload.get("ref") is not None and w["hwnd"] in self._elements_cache
-                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=not use_cache)
-                el, how = resolve_element(
-                    elements,
-                    ref=payload.get("ref"),
-                    name=payload.get("name"),
-                    automation_id=payload.get("automation_id"),
-                    control_type=payload.get("control_type"),
-                    child_hwnd=payload.get("child_hwnd"),
-                    child_idx=payload.get("child_idx"),
-                )
+                w, el, how, waited_s = self._resolve_window_and_element(payload, require_enabled=True)
+            else:
+                w, waited_s = self._select_target_window_with_wait(payload)
 
+            t_type0 = time.perf_counter()
             res = type_into_grounded_element(
                 w["hwnd"],
                 text=text,
@@ -855,6 +970,9 @@ class GuiSessionController:
                 mode=mode,
                 press_enter=bool(payload.get("press_enter", False)),
             )
+            if waited_s > 0:
+                res["auto_waited_s"] = waited_s
+            self.perf.record("type", self._active_pids(), latency_ms=(time.perf_counter() - t_type0) * 1000.0)
             if res.get("screen_xy"):
                 self.last_click = {"screen_xy": res["screen_xy"], "ts": time.time()}
             wait_after = float(payload.get("wait_after", 0.4))
@@ -1110,21 +1228,13 @@ class GuiSessionController:
 
     def select_option(self, payload: dict[str, Any]) -> dict[str, Any]:
         def _do() -> dict[str, Any]:
-            w = self._select_target_window(payload)
             option = str(payload.get("option", "")).strip()
             if not option:
                 raise ValueError("Parametro 'option' e obrigatorio.")
-            elements = self._get_or_collect_elements(w["hwnd"], force_refresh=payload.get("ref") is None)
-            el, how = resolve_element(
-                elements,
-                ref=payload.get("ref"),
-                name=payload.get("name"),
-                automation_id=payload.get("automation_id"),
-                control_type=payload.get("control_type"),
-                child_hwnd=payload.get("child_hwnd"),
-                child_idx=payload.get("child_idx"),
-            )
+            w, el, how, waited_s = self._resolve_window_and_element(payload, require_enabled=True)
             detail = semantic_select_option(w["hwnd"], el, option)
+            if waited_s > 0:
+                detail["auto_waited_s"] = waited_s
             self.recorded_steps.append({"action": "select", "window_cls": w["cls"], "name": el.get("name") or payload.get("name"), "option": option})
             snap = self._inspect_sync(capture=True, annotate=True, include_raw_trees=False) if payload.get("capture", True) else None
             self._record_event("select", f"{w['cls']} ({how}) -> {option!r}", window_cls=w["cls"], snap=snap)
@@ -1137,19 +1247,13 @@ class GuiSessionController:
 
     def set_checkbox(self, payload: dict[str, Any]) -> dict[str, Any]:
         def _do() -> dict[str, Any]:
-            w = self._select_target_window(payload)
             checked = bool(payload.get("checked", True))
-            elements = self._get_or_collect_elements(w["hwnd"], force_refresh=payload.get("ref") is None)
-            el, how = resolve_element(
-                elements,
-                ref=payload.get("ref"),
-                name=payload.get("name"),
-                automation_id=payload.get("automation_id"),
-                control_type=payload.get("control_type") or "CheckBox",
-                child_hwnd=payload.get("child_hwnd"),
-                child_idx=payload.get("child_idx"),
+            w, el, how, waited_s = self._resolve_window_and_element(
+                payload, default_control_type="CheckBox", require_enabled=True
             )
             detail = semantic_set_checkbox(w["hwnd"], el, checked=checked)
+            if waited_s > 0:
+                detail["auto_waited_s"] = waited_s
             self.recorded_steps.append({"action": "checkbox", "window_cls": w["cls"], "name": el.get("name") or payload.get("name"), "checked": checked})
             snap = self._inspect_sync(capture=True, annotate=True, include_raw_trees=False) if payload.get("capture", True) else None
             self._record_event("checkbox", f"{w['cls']} ({how}) -> checked={checked}", window_cls=w["cls"], snap=snap)
@@ -1207,6 +1311,77 @@ class GuiSessionController:
             out_path=out_path,
             append_no_crash=bool(payload.get("append_no_crash", True)),
         )
+
+    def responsive_audit(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            res = run_responsive_audit(
+                self,
+                w,
+                viewports=payload.get("viewports"),
+                use_ocr=bool(payload.get("use_ocr", False)),
+                restore_original=bool(payload.get("restore_original", True)),
+            )
+            self._record_event(
+                "responsive_audit",
+                f"{w['cls']}: {res['viewports_tested']} viewports, {res['total_errors']} erros, {res['total_warnings']} avisos",
+                window_cls=w["cls"],
+                passed=res["passed"],
+            )
+            return res
+
+        return self.worker.submit(_do)
+
+    def a11y_audit(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            res = run_a11y_audit(
+                w,
+                max_tabs=int(payload.get("max_tabs", 25)),
+                check_tab_order=bool(payload.get("check_tab_order", True)),
+            )
+            self._record_event(
+                "a11y_audit",
+                f"{w['cls']}: {res['error_count']} erros, {res['warning_count']} avisos, {res['unique_tab_stops']} tab-stops",
+                window_cls=w["cls"],
+                passed=res["passed"],
+            )
+            return res
+
+        return self.worker.submit(_do)
+
+    def perf_summary(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            if self._is_target_alive():
+                self.perf.record("perf_check", self._active_pids())
+            return {"uipi": self.uipi_info, **self.perf.summary()}
+
+        return self.worker.submit(_do)
+
+    def approve_baseline(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Approve/update a visual baseline PNG from a captured screenshot or live window capture."""
+
+        def _do() -> dict[str, Any]:
+            baseline = payload.get("baseline")
+            if not baseline:
+                raise ValueError("Parametro 'baseline' e obrigatorio.")
+            dst = pathlib.Path(str(baseline)).resolve()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if payload.get("current"):
+                src = pathlib.Path(str(payload["current"])).resolve()
+                if not src.is_file():
+                    raise FileNotFoundError(f"Imagem atual nao encontrada: {src}")
+                shutil.copy2(src, dst)
+                source_desc = str(src)
+            else:
+                w = self._select_target_window(payload)
+                _, _, img = capture_window_image(w["hwnd"], crop_dwm=True)
+                img.save(dst)
+                source_desc = f"live:{w['cls']}"
+            self._record_event("approve_baseline", f"Baseline atualizada: {dst.name}")
+            return {"approved": True, "baseline": str(dst), "source": source_desc}
+
+        return self.worker.submit(_do)
 
     def wait(self, payload: dict[str, Any]) -> dict[str, Any]:
         def _do() -> dict[str, Any]:
@@ -1370,6 +1545,11 @@ class GuiSessionController:
         }
 
     def _cleanup_sync(self, kill_attached: bool = False) -> dict[str, Any]:
+        video_info: dict[str, Any] | None = None
+        if self.video_recorder is not None:
+            video_info = self.video_recorder.stop_and_save("session.gif")
+            self.video_recorder = None
+
         killed_pids: list[int] = []
         if self.root_pid is not None and (not self.attached or kill_attached):
             pids = get_process_tree_pids(self.root_pid)
@@ -1396,6 +1576,9 @@ class GuiSessionController:
             "killed_pid": self.root_pid if killed_pids else None,
             "killed_pids": killed_pids,
             "isolated_desktop_closed": desktop_closed,
+            "session_gif": video_info.get("gif_path") if video_info else None,
+            "session_mp4": video_info.get("mp4_path") if video_info else None,
+            "perf": self.perf.summary(),
             **sb_res,
         }
         self.proc = None
@@ -1419,9 +1602,91 @@ class GuiSessionController:
         return self.worker.submit(_do)
 
 
+class SessionManager:
+    """Manages multiple concurrent named GUI sessions (default='default') inside one daemon or MCP server."""
+
+    def __init__(self, base_out_dir: str | pathlib.Path) -> None:
+        self.base_out_dir = pathlib.Path(base_out_dir).resolve()
+        self.base_out_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self.sessions: dict[str, GuiSessionController] = {"default": GuiSessionController(self.base_out_dir)}
+
+    def get(self, name: str | None = None) -> GuiSessionController:
+        key = (name or "default").strip() or "default"
+        with self._lock:
+            if key not in self.sessions:
+                sub = self.base_out_dir / f"session_{_safe_name(key)}"
+                self.sessions[key] = GuiSessionController(sub)
+            return self.sessions[key]
+
+    def list_sessions(self) -> dict[str, Any]:
+        with self._lock:
+            items = {k: ctrl.health() for k, ctrl in self.sessions.items()}
+        return {"count": len(items), "sessions": items}
+
+    def diff_sessions(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Visually compare the active windows of two concurrent named sessions side-by-side."""
+        sa = str(payload.get("session_a") or "default")
+        sb = str(payload.get("session_b") or "")
+        if not sb:
+            raise ValueError("Parametro 'session_b' e obrigatorio para diff_sessions.")
+        ctrl_a = self.get(sa)
+        ctrl_b = self.get(sb)
+
+        def _cap(ctrl: GuiSessionController, cls: str | None, title: str | None):
+            def _inner():
+                w = ctrl._select_target_window({"window_cls": cls, "window_title": title})
+                _, _, img = capture_window_image(w["hwnd"], crop_dwm=True)
+                return w, img
+
+            return ctrl.worker.submit(_inner)
+
+        wa, img_a = _cap(ctrl_a, payload.get("window_cls_a") or payload.get("window_cls"), payload.get("window_title_a"))
+        wb, img_b = _cap(ctrl_b, payload.get("window_cls_b") or payload.get("window_cls"), payload.get("window_title_b"))
+        out_p = pathlib.Path(payload["out_path"]) if payload.get("out_path") else (
+            self.base_out_dir / f"diff_{_safe_name(sa)}_vs_{_safe_name(sb)}_{int(time.time())}.png"
+        )
+        res = compare_images(
+            baseline=img_a,
+            current=img_b,
+            max_diff_ratio=float(payload.get("max_diff_ratio", 0.01)),
+            channel_tolerance=int(payload.get("channel_tolerance", 8)),
+            max_shift_px=int(payload.get("max_shift_px", 1)),
+            min_ssim=float(payload["min_ssim"]) if payload.get("min_ssim") is not None else None,
+            ignore_rects=payload.get("ignore_rects"),
+            diff_out_path=out_p,
+        )
+        return {"session_a": sa, "session_b": sb, "window_a": wa, "window_b": wb, **res}
+
+    def prune(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload or {}
+        with self._lock:
+            active_dirs = {
+                str(c.sandbox.tmp_dir)
+                for c in self.sessions.values()
+                if c.sandbox and c.sandbox.tmp_dir
+            }
+        return prune_orphans(
+            roots=payload.get("roots"),
+            max_age_hours=float(payload.get("max_age_hours", 2.0)),
+            active_dirs=active_dirs,
+            reg_base_keys=payload.get("reg_base_keys"),
+            dry_run=bool(payload.get("dry_run", False)),
+        )
+
+    def cleanup_all(self) -> None:
+        with self._lock:
+            ctrls = list(self.sessions.values())
+        for c in ctrls:
+            try:
+                c._cleanup_sync()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def serve(port: int, out_dir: str | pathlib.Path) -> None:
-    controller = GuiSessionController(out_dir=out_dir)
-    atexit.register(controller._cleanup_sync)
+    manager = SessionManager(base_out_dir=out_dir)
+    atexit.register(manager.cleanup_all)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -1454,9 +1719,14 @@ def serve(port: int, out_dir: str | pathlib.Path) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path_only = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
+            sess_name = qs.get("session", ["default"])[0]
+            controller = manager.get(sess_name)
 
             if path_only in ("/", "/index.html"):
                 self._send_bytes(200, "text/html; charset=utf-8", LIVE_HTML.encode("utf-8"))
+                return
+            if path_only == "/sessions":
+                self._send_json(200, manager.list_sessions())
                 return
             if path_only == "/health":
                 self._send_json(200, controller.health())
@@ -1467,6 +1737,9 @@ def serve(port: int, out_dir: str | pathlib.Path) -> None:
                 return
             if path_only == "/events":
                 self._send_json(200, controller.events_snapshot())
+                return
+            if path_only == "/perf":
+                self._send_json(200, controller.perf_summary())
                 return
             if path_only == "/live.jpg":
                 try:
@@ -1479,8 +1752,9 @@ def serve(port: int, out_dir: str | pathlib.Path) -> None:
             if path_only.startswith("/shots/"):
                 fname = pathlib.Path(urllib.parse.unquote(path_only[len("/shots/") :])).name
                 shot_file = controller.out_dir / fname
-                if shot_file.is_file() and shot_file.suffix.lower() in (".png", ".jpg", ".jpeg"):
-                    ctype = "image/png" if shot_file.suffix.lower() == ".png" else "image/jpeg"
+                if shot_file.is_file() and shot_file.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif"):
+                    ext = shot_file.suffix.lower()
+                    ctype = "image/png" if ext == ".png" else ("image/gif" if ext == ".gif" else "image/jpeg")
                     self._send_bytes(200, ctype, shot_file.read_bytes())
                     return
                 self._send_json(404, {"error": f"Screenshot nao encontrado: {fname}"})
@@ -1490,6 +1764,17 @@ def serve(port: int, out_dir: str | pathlib.Path) -> None:
         def do_POST(self) -> None:  # noqa: N802
             try:
                 payload = self._read_json()
+                if self.path == "/sessions":
+                    self._send_json(200, manager.list_sessions())
+                    return
+                if self.path == "/diff-sessions":
+                    self._send_json(200, manager.diff_sessions(payload))
+                    return
+                if self.path == "/prune":
+                    self._send_json(200, manager.prune(payload))
+                    return
+
+                controller = manager.get(payload.get("session"))
                 routes: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
                     "/start": controller.start,
                     "/attach": controller.attach,
@@ -1514,6 +1799,10 @@ def serve(port: int, out_dir: str | pathlib.Path) -> None:
                     "/find-image": controller.find_image,
                     "/diff": controller.diff,
                     "/lint": controller.lint,
+                    "/responsive-audit": controller.responsive_audit,
+                    "/a11y-audit": controller.a11y_audit,
+                    "/perf": controller.perf_summary,
+                    "/approve-baseline": controller.approve_baseline,
                     "/wait": controller.wait,
                     "/assert": controller.assert_state,
                     "/query": controller.query,
@@ -1533,6 +1822,7 @@ def serve(port: int, out_dir: str | pathlib.Path) -> None:
                     res["shutdown"] = bool(payload.get("shutdown_daemon", False))
                     self._send_json(200, res)
                     if payload.get("shutdown_daemon"):
+                        manager.cleanup_all()
                         threading.Thread(target=server.shutdown, daemon=True).start()
                     return
                 self._send_json(404, {"error": f"Unknown POST path: {self.path}"})
@@ -1542,7 +1832,7 @@ def serve(port: int, out_dir: str | pathlib.Path) -> None:
     server = _ReuseThreadingHTTPServer(("127.0.0.1", port), Handler)
 
     def _sig_handler(_signum, _frame):
-        controller._cleanup_sync()
+        manager.cleanup_all()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -1551,9 +1841,9 @@ def serve(port: int, out_dir: str | pathlib.Path) -> None:
         except Exception:  # noqa: BLE001
             pass
 
-    print(json.dumps({"listening": f"http://127.0.0.1:{port}", "out_dir": str(controller.out_dir)}), flush=True)
+    print(json.dumps({"listening": f"http://127.0.0.1:{port}", "out_dir": str(manager.base_out_dir)}), flush=True)
     try:
         server.serve_forever()
     finally:
-        controller._cleanup_sync()
+        manager.cleanup_all()
         server.server_close()

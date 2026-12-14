@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""XSS-safe Live Monitor HTML view and interactive visual test report / replay generator."""
+"""XSS-safe Interactive Live Monitor (SoM, Remote Click, Perf KPIs, Multi-Session, Baseline Approve) & Replay HTML."""
 from __future__ import annotations
 
 import html
@@ -22,21 +22,26 @@ LIVE_HTML = """<!doctype html>
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: system-ui, Segoe UI, sans-serif; background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh; }
-  header { display: flex; align-items: center; gap: 8px; padding: 7px 12px; background: var(--panel); border-bottom: 1px solid var(--border); font-size: 12px; flex-wrap: wrap; }
+  header { display: flex; align-items: center; gap: 7px; padding: 7px 12px; background: var(--panel); border-bottom: 1px solid var(--border); font-size: 12px; flex-wrap: wrap; }
   .badge { padding: 2px 9px; border-radius: 999px; font-weight: 700; font-size: 11px; letter-spacing: .3px; }
   .b-ok { background: #14532d; color: #86efac; }
   .b-wait { background: #451a03; color: #fcd34d; }
   .b-err { background: #7f1d1d; color: #fca5a5; }
   .b-off { background: #334155; color: #cbd5e1; }
-  .coords { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--accent); background: #0f172a; padding: 2px 7px; border-radius: 5px; border: 1px solid var(--border); }
+  .pill { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--accent); background: #0f172a; padding: 2px 7px; border-radius: 5px; border: 1px solid var(--border); }
   .spacer { flex: 1; }
-  button { background: #1e293b; color: var(--text); border: 1px solid #475569; border-radius: 6px; padding: 4px 10px; font-size: 11px; cursor: pointer; }
+  select, input[type=text] { background: #0f172a; color: var(--text); border: 1px solid #475569; border-radius: 6px; padding: 3px 7px; font-size: 11px; }
+  button { background: #1e293b; color: var(--text); border: 1px solid #475569; border-radius: 6px; padding: 4px 9px; font-size: 11px; cursor: pointer; }
   button:hover { background: #334155; }
   button.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
-  main { flex: 1; display: grid; grid-template-columns: 1fr 300px; min-height: 0; }
-  @media (max-width: 760px) { main { grid-template-columns: 1fr; grid-template-rows: 1fr 180px; } }
-  .stage { display: flex; align-items: center; justify-content: center; padding: 8px; overflow: hidden; background: #020617; position: relative; }
-  .stage img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 6px; border: 1px solid var(--border); background: #0f172a; cursor: crosshair; }
+  button.warn { background: #92400e; border-color: #f59e0b; color: #fef3c7; }
+  main { flex: 1; display: grid; grid-template-columns: 1fr 310px; min-height: 0; }
+  @media (max-width: 780px) { main { grid-template-columns: 1fr; grid-template-rows: 1fr 190px; } }
+  .stage { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 8px; overflow: hidden; background: #020617; position: relative; gap: 6px; }
+  .stage img { max-width: 100%; max-height: calc(100% - 34px); object-fit: contain; border-radius: 6px; border: 1px solid var(--border); background: #0f172a; cursor: crosshair; }
+  .remote-bar { display: none; gap: 6px; align-items: center; width: 100%; max-width: 680px; }
+  .remote-bar.show { display: flex; }
+  .remote-bar input { flex: 1; }
   aside { border-left: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
   aside h2 { margin: 0; padding: 8px 10px; font-size: 11px; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; }
   #log { flex: 1; overflow-y: auto; padding: 6px; font-size: 11px; display: flex; flex-direction: column; gap: 5px; }
@@ -52,17 +57,26 @@ LIVE_HTML = """<!doctype html>
 <body>
 <header>
   <strong>WinGuiAgent</strong>
+  <select id="sessSel" title="Sessao ativa"><option value="default">default</option></select>
   <span id="badge" class="badge b-wait">CONECTANDO</span>
-  <span id="meta" style="color:var(--muted)"></span>
-  <span id="coords" class="coords">x: -, y: -</span>
+  <span id="perfPill" class="pill" title="RAM / GDI / USER handles">RAM: -</span>
+  <span id="coords" class="pill">x: -, y: -</span>
   <span class="spacer"></span>
+  <button id="btnRemote" title="Permite clicar direto na tela ao vivo (inclusive em Desktop Isolado)">Controle Remoto</button>
   <button id="btnSom">Caixas SoM</button>
   <button id="btnLive" class="active">Ao Vivo</button>
   <button id="btnPause">Pausar</button>
 </header>
 <main>
   <div class="stage">
-    <img id="screen" alt="Tela do aplicativo em teste" src="/live.jpg?max_w=1080&som=0" />
+    <img id="screen" alt="Tela do aplicativo em teste" src="/live.jpg?max_w=1080&som=0&session=default" />
+    <div id="remoteBar" class="remote-bar">
+      <input id="remoteText" type="text" placeholder="Enviar texto ou tecla (ex: Ola mundo)" />
+      <button id="btnSendText">Digitar</button>
+      <button id="btnSendEnter">ENTER</button>
+      <button id="btnSendEsc">ESC</button>
+      <button id="btnApproveBase" title="Salvar captura atual como baseline">Aprovar Baseline</button>
+    </div>
   </div>
   <aside>
     <h2><span>Eventos (<span id="evCount">0</span>)</span><span id="assertSummary"></span></h2>
@@ -73,57 +87,127 @@ LIVE_HTML = """<!doctype html>
 let paused = false;
 let liveMode = true;
 let showSom = false;
+let remoteControl = false;
+let currentSession = 'default';
+
 const img = document.getElementById('screen');
 const badge = document.getElementById('badge');
-const meta = document.getElementById('meta');
+const perfPill = document.getElementById('perfPill');
 const coords = document.getElementById('coords');
 const logEl = document.getElementById('log');
 const evCount = document.getElementById('evCount');
 const assertSummary = document.getElementById('assertSummary');
+const sessSel = document.getElementById('sessSel');
 const btnSom = document.getElementById('btnSom');
 const btnLive = document.getElementById('btnLive');
 const btnPause = document.getElementById('btnPause');
+const btnRemote = document.getElementById('btnRemote');
+const remoteBar = document.getElementById('remoteBar');
+const remoteText = document.getElementById('remoteText');
 
-btnSom.onclick = () => {
-  showSom = !showSom;
-  btnSom.classList.toggle('active', showSom);
-  refreshFrame();
-};
-btnPause.onclick = () => {
-  paused = !paused;
-  btnPause.textContent = paused ? 'Retomar' : 'Pausar';
-  btnPause.classList.toggle('active', paused);
-};
-btnLive.onclick = () => {
+sessSel.onchange = () => {
+  currentSession = sessSel.value || 'default';
   liveMode = true;
-  btnLive.classList.add('active');
   refreshFrame();
+  refreshEvents();
+};
+btnSom.onclick = () => { showSom = !showSom; btnSom.classList.toggle('active', showSom); refreshFrame(); };
+btnPause.onclick = () => { paused = !paused; btnPause.textContent = paused ? 'Retomar' : 'Pausar'; btnPause.classList.toggle('active', paused); };
+btnLive.onclick = () => { liveMode = true; btnLive.classList.add('active'); refreshFrame(); };
+btnRemote.onclick = () => {
+  remoteControl = !remoteControl;
+  btnRemote.classList.toggle('warn', remoteControl);
+  remoteBar.classList.toggle('show', remoteControl);
 };
 
-img.addEventListener('mousemove', (e) => {
+async function postApi(path, body) {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session: currentSession, ...body }),
+  });
+  return r.json();
+}
+
+function getImageXY(e) {
   const rect = img.getBoundingClientRect();
-  if (!rect.width || !rect.height || !img.naturalWidth) return;
+  if (!rect.width || !rect.height || !img.naturalWidth) return null;
   const rx = Math.round(((e.clientX - rect.left) / rect.width) * img.naturalWidth);
   const ry = Math.round(((e.clientY - rect.top) / rect.height) * img.naturalHeight);
-  coords.textContent = `x: ${rx}, y: ${ry}`;
+  return { x: rx, y: ry };
+}
+
+img.addEventListener('mousemove', (e) => {
+  const p = getImageXY(e);
+  if (p) coords.textContent = `x: ${p.x}, y: ${p.y}`;
 });
+
+img.addEventListener('click', async (e) => {
+  if (!remoteControl || !liveMode) return;
+  const p = getImageXY(e);
+  if (!p) return;
+  await postApi('/click', { x: p.x, y: p.y, capture: false, wait_after: 0.25 });
+  refreshFrame();
+  refreshEvents();
+});
+
+document.getElementById('btnSendText').onclick = async () => {
+  if (!remoteText.value) return;
+  await postApi('/type', { text: remoteText.value, clear: false, capture: false, wait_after: 0.2 });
+  remoteText.value = '';
+  refreshFrame();
+};
+document.getElementById('btnSendEnter').onclick = async () => { await postApi('/key', { key: 'ENTER', capture: false, wait_after: 0.2 }); refreshFrame(); };
+document.getElementById('btnSendEsc').onclick = async () => { await postApi('/key', { key: 'ESC', capture: false, wait_after: 0.2 }); refreshFrame(); };
+document.getElementById('btnApproveBase').onclick = async () => {
+  const dest = prompt('Caminho da imagem baseline para aprovar/atualizar:');
+  if (!dest) return;
+  const res = await postApi('/approve-baseline', { baseline: dest });
+  alert(res.approved ? ('Baseline salva em: ' + res.baseline) : ('Erro: ' + (res.error || 'desconhecido')));
+};
 
 function refreshFrame() {
   if (!paused && liveMode) {
     const nxt = new Image();
     nxt.onload = () => { img.src = nxt.src; };
-    nxt.src = `/live.jpg?max_w=1080&som=${showSom ? 1 : 0}&t=${Date.now()}`;
+    nxt.src = `/live.jpg?max_w=1080&som=${showSom ? 1 : 0}&session=${encodeURIComponent(currentSession)}&t=${Date.now()}`;
   }
+}
+
+async function refreshSessions() {
+  try {
+    const r = await fetch('/sessions', { cache: 'no-store' });
+    if (!r.ok) return;
+    const data = await r.json();
+    const names = Object.keys(data.sessions || {});
+    if (names.length && names.length !== sessSel.options.length) {
+      sessSel.textContent = '';
+      for (const n of names) {
+        const opt = document.createElement('option');
+        opt.value = n;
+        opt.textContent = n;
+        if (n === currentSession) opt.selected = true;
+        sessSel.appendChild(opt);
+      }
+    }
+  } catch (e) {}
 }
 
 async function refreshEvents() {
   try {
-    const r = await fetch('/events', { cache: 'no-store' });
+    const r = await fetch('/events?session=' + encodeURIComponent(currentSession), { cache: 'no-store' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
     const h = data.health || {};
     const events = data.events || [];
     evCount.textContent = String(events.length);
+
+    if (h.perf_latest) {
+      const p = h.perf_latest;
+      perfPill.textContent = `RAM ${p.working_set_mb}MB · GDI ${p.gdi_handles} · USER ${p.user_handles}`;
+    } else {
+      perfPill.textContent = 'RAM: -';
+    }
 
     let passN = 0, failN = 0;
     for (const ev of events) {
@@ -135,6 +219,9 @@ async function refreshEvents() {
     if (data.crash_detected || data.mad_except_detected) {
       badge.className = 'badge b-err';
       badge.textContent = data.mad_except_detected ? 'MADEXCEPT' : 'CRASH';
+    } else if (h.uipi && h.uipi.uipi_blocked) {
+      badge.className = 'badge b-err';
+      badge.textContent = 'UIPI/ADMIN';
     } else if (h.active_pid) {
       badge.className = 'badge b-ok';
       badge.textContent = `ATIVO · PID ${h.active_pid}`;
@@ -142,11 +229,6 @@ async function refreshEvents() {
       badge.className = 'badge b-wait';
       badge.textContent = 'AGUARDANDO';
     }
-    const parts = [];
-    if (h.mode) parts.push(h.mode);
-    if (h.sandbox) parts.push('sandbox=' + h.sandbox);
-    if (h.server_profile) parts.push(h.server_profile);
-    meta.textContent = parts.join(' · ');
 
     logEl.textContent = '';
     for (const ev of [...events].reverse()) {
@@ -164,7 +246,7 @@ async function refreshEvents() {
 
       const msg = document.createElement('div');
       msg.className = 'msg';
-      const shotLabel = ev.diff_name ? ' [DIFF]' : (ev.annotated_name ? ' [SoM]' : (ev.screenshot_name ? ' [IMG]' : ''));
+      const shotLabel = ev.diff_name ? ' [DIFF/LINT]' : (ev.annotated_name ? ' [SoM]' : (ev.screenshot_name ? ' [IMG]' : ''));
       msg.textContent = String(ev.summary || '') + shotLabel;
 
       div.appendChild(top);
@@ -175,7 +257,7 @@ async function refreshEvents() {
         div.onclick = () => {
           liveMode = false;
           btnLive.classList.remove('active');
-          img.src = '/shots/' + encodeURIComponent(previewFile) + '?t=' + Date.now();
+          img.src = `/shots/${encodeURIComponent(previewFile)}?session=${encodeURIComponent(currentSession)}&t=${Date.now()}`;
         };
       }
       logEl.appendChild(div);
@@ -187,8 +269,10 @@ async function refreshEvents() {
 }
 
 setInterval(refreshFrame, 450);
-setInterval(refreshEvents, 750);
+setInterval(refreshEvents, 800);
+setInterval(refreshSessions, 2500);
 refreshEvents();
+refreshSessions();
 </script>
 </body>
 </html>
@@ -196,7 +280,7 @@ refreshEvents();
 
 
 def generate_replay_html(out_dir: pathlib.Path, events: list[dict[str, Any]]) -> pathlib.Path:
-    """Generate a self-contained, XSS-safe replay.html inside out_dir with SoM/Diff toggle and assertion stats."""
+    """Generate a self-contained, XSS-safe replay.html inside out_dir with SoM/Diff toggle, GIF link and assertion stats."""
     steps: list[dict[str, Any]] = []
     for i, ev in enumerate(events, 1):
         shot_name = ev.get("screenshot_name") or (pathlib.Path(ev["screenshot"]).name if ev.get("screenshot") else "")
@@ -235,11 +319,12 @@ def generate_replay_html(out_dir: pathlib.Path, events: list[dict[str, Any]]) ->
 
     pass_count = sum(1 for s in steps if s["passed"] is True)
     fail_count = sum(1 for s in steps if s["passed"] is False)
+    has_gif = (out_dir / "session.gif").is_file()
 
-    # Escape </script> safely inside embedded JSON
     steps_json = json.dumps(steps, ensure_ascii=False).replace("</", "<\\/")
     shots_json = json.dumps(shots, ensure_ascii=False).replace("</", "<\\/")
     title = html.escape(f"WinGuiAgent Replay — {out_dir.name}")
+    gif_link = '<a href="session.gif" target="_blank" style="color:#38bdf8;font-size:12px;text-decoration:none;border:1px solid #334155;padding:3px 8px;border-radius:6px">Ver GIF</a>' if has_gif else ""
 
     doc = f"""<!doctype html>
 <html lang="pt-BR">
@@ -279,6 +364,7 @@ def generate_replay_html(out_dir: pathlib.Path, events: list[dict[str, Any]]) ->
   <strong>{title}</strong>
   <span class="kpi k-ok">PASS: {pass_count}</span>
   <span class="kpi k-err">FAIL: {fail_count}</span>
+  {gif_link}
   <button id="prevBtn">&#9664; Anterior</button>
   <button id="playBtn">&#9654; Play</button>
   <button id="nextBtn">Proximo &#9654;</button>
@@ -286,7 +372,7 @@ def generate_replay_html(out_dir: pathlib.Path, events: list[dict[str, Any]]) ->
   <span class="spacer"></span>
   <button id="modeRaw" class="active">Original</button>
   <button id="modeSom">SoM</button>
-  <button id="modeDiff">Diff</button>
+  <button id="modeDiff">Diff/Lint</button>
 </header>
 <main>
   <div class="view">
@@ -321,7 +407,7 @@ const filterButtons = {{ all: document.getElementById('fAll'), assert: document.
 function pickImage(s) {{
   if (viewMode === 'diff' && s.diff) return s.diff;
   if (viewMode === 'som' && s.annotated) return s.annotated;
-  return s.diff && viewMode === 'diff' ? s.diff : (s.shot || s.annotated || s.diff || '');
+  return s.shot || s.annotated || s.diff || '';
 }}
 
 function setViewMode(m) {{
