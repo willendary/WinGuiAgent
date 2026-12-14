@@ -7,7 +7,7 @@ import time
 from typing import Any, TYPE_CHECKING
 
 from win_gui_agent.audits import run_a11y_audit, run_responsive_audit
-from win_gui_agent.crash import detect_crashes_in_windows
+from win_gui_agent.crash import decode_exit_code, detect_crashes_in_windows, detect_hung_windows
 from win_gui_agent.grounding import collect_elements, resolve_element
 from win_gui_agent.linter import lint_window_layout
 from win_gui_agent.vision import (
@@ -37,12 +37,31 @@ def evaluate_assertion(controller: "GuiSessionController", spec: dict[str, Any])
 
     if kind == "no_crash":
         alive = controller._is_target_alive()
-        crashes = detect_crashes_in_windows(wins) if alive else []
+        check_hang = bool(spec.get("check_hang", False))
+        crashes = detect_crashes_in_windows(wins, target_pids=pids, check_hang=check_hang) if alive else []
         passed = alive and not crashes
+        exit_info = decode_exit_code(controller.proc.poll()) if (not alive and controller.proc is not None) else None
         msg = "Processo ativo sem crashes." if passed else (
-            "Processo alvo encerrou inesperadamente." if not alive else f"Detectados {len(crashes)} erros/crashes."
+            f"Processo alvo encerrou inesperadamente ({exit_info['name']} {exit_info['hex']})."
+            if (not alive and exit_info and exit_info.get("hex"))
+            else ("Processo alvo encerrou inesperadamente." if not alive else f"Detectados {len(crashes)} erros/crashes.")
         )
-        return {"passed": passed, "kind": kind, "message": msg, "details": {"alive": alive, "crashes": crashes}}
+        return {
+            "passed": passed,
+            "kind": kind,
+            "message": msg,
+            "details": {"alive": alive, "crashes": crashes, "exit_info": exit_info},
+        }
+
+    if kind == "no_hang":
+        alive = controller._is_target_alive()
+        timeout_ms = int(spec.get("hang_timeout_ms", 1000))
+        hung = detect_hung_windows(wins, timeout_ms=timeout_ms) if alive else []
+        passed = alive and not hung
+        msg = "Todas as janelas respondendo normalmente." if passed else (
+            "Processo alvo nao esta ativo." if not alive else f"Detectadas {len(hung)} janelas congeladas (hang)."
+        )
+        return {"passed": passed, "kind": kind, "message": msg, "details": {"alive": alive, "hung_windows": hung}}
 
     if kind == "perf_budget":
         eval_res = controller.perf.evaluate_budget(spec, current_pids=pids)

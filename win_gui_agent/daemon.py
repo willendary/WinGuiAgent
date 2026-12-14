@@ -24,7 +24,7 @@ import uiautomation as auto
 from win_gui_agent.assertions import evaluate_assertion
 from win_gui_agent.audits import run_a11y_audit, run_responsive_audit
 from win_gui_agent.config import AppProfile, WinGuiSettings
-from win_gui_agent.crash import detect_crashes_in_windows, inspect_crashes, inspect_madexcept
+from win_gui_agent.crash import decode_exit_code, detect_crashes_in_windows, inspect_crashes, inspect_madexcept
 from win_gui_agent.desktop import IsolatedDesktop, WindowsJobObject, get_current_desktop_name
 from win_gui_agent.diagnostics import PerfTracker, check_uipi_mismatch
 from win_gui_agent.errors import (
@@ -257,9 +257,10 @@ class GuiSessionController:
             )
         if not self._is_target_alive():
             rc = self.proc.poll() if self.proc else None
+            exit_info = decode_exit_code(rc)
             raise ProcessNotRunningError(
-                f"Processo alvo (PID={self.root_pid}) nao esta mais em execucao (rc={rc}).",
-                details={"pid": self.root_pid, "returncode": rc},
+                f"Processo alvo (PID={self.root_pid}) nao esta mais em execucao (rc={rc}, {exit_info['name']}).",
+                details={"pid": self.root_pid, "returncode": rc, "exit_info": exit_info},
             )
         return self._active_pids()
 
@@ -603,7 +604,7 @@ class GuiSessionController:
     ) -> dict[str, Any]:
         pids = self._require_pids()
         wins = enum_all_windows(pids=pids)
-        crashes = detect_crashes_in_windows(wins)
+        crashes = detect_crashes_in_windows(wins, target_pids=pids)
         mad_except = any(c["detector"] == "madexcept" for c in crashes)
 
         results: list[dict[str, Any]] = []
@@ -1534,7 +1535,7 @@ class GuiSessionController:
                     raise RuntimeError(f"Processo alvo encerrou durante wait (PID={self.root_pid}).")
                 pids = self._active_pids()
                 wins = enum_all_windows(pids=pids)
-                crashes = detect_crashes_in_windows(wins)
+                crashes = detect_crashes_in_windows(wins, target_pids=pids)
                 if crashes and not (cls and cls.lower() == "madexceptwndclass"):
                     return {"found": False, "crash_detected": True, "mad_except_detected": any(c["detector"] == "madexcept" for c in crashes), "crashes": crashes}
 
