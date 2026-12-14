@@ -15,6 +15,23 @@ dependencies = [
   "numpy>=1.24",
 ]
 
+[project.optional-dependencies]
+gpu = ["mss>=9.0"]
+pdf = ["pypdfium2>=4.28"]
+db = ["psycopg>=3.1"]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.6",
+  "mypy>=1.11",
+  "coverage>=7.5",
+  "build>=1.2",
+  "bandit>=1.7",
+]
+all = [
+  "mss>=9.0",
+  "pypdfium2>=4.28",
+]
+
 [project.scripts]
 win-gui-agent = "win_gui_agent.client:main"
 wga = "win_gui_agent.client:main"

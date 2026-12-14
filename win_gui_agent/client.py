@@ -14,6 +14,7 @@ from typing import Any
 from win_gui_agent import __version__
 from win_gui_agent.compare_builds import compare_builds
 from win_gui_agent.daemon import serve
+from win_gui_agent.doctor import format_doctor_text, run_doctor
 from win_gui_agent.recorder import record_human_session
 from win_gui_agent.runner import run_scenario
 from win_gui_agent.sandboxes import prune_orphans
@@ -115,6 +116,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("mcp", help="Start stdio MCP (Model Context Protocol) server for AI agents (37 tools).")
     sp.add_argument("--out-dir", default=None)
+
+    sp = sub.add_parser("doctor", help="Diagnose Windows environment, dependencies, OCR, WGC, DPI, UAC & MCP readiness.")
+    sp.add_argument("--port", type=int, default=18765, help="Daemon port to check availability.")
+    sp.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output.")
+    sp.add_argument("--fast", action="store_true", help="Skip PowerShell WinRT probe for ultra-fast check.")
 
     sp = sub.add_parser("health", help="Check daemon health, UIPI status, and latest perf metrics.")
     _add_session_opts(sp)
@@ -542,6 +548,13 @@ def main(argv: list[str] | None = None) -> int:
 
         run_mcp_stdio(out_dir=args.out_dir)
         return 0
+    if args.cmd == "doctor":
+        rep = run_doctor(port=args.port, check_winrt=not args.fast)
+        if args.as_json:
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+        else:
+            print(format_doctor_text(rep))
+        return 0 if rep["ok"] else 1
     if args.cmd == "run":
         report = run_scenario(
             args.scenario,
