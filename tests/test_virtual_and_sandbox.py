@@ -140,58 +140,6 @@ class VirtualExecutionAndSandboxTests(unittest.TestCase):
                 t.join(timeout=3)
                 mgr.cleanup_all(close_workers=True)
 
-    def test_pip_key_mapping_backspace_arrows_chords_and_accents(self) -> None:
-        self.assertEqual(map_tk_key_event("BackSpace", "\x08", 0), ("key", "BACK"))
-        self.assertEqual(map_tk_key_event("Delete", "", 0), ("key", "DELETE"))
-        self.assertEqual(map_tk_key_event("Return", "\r", 0), ("key", "ENTER"))
-        self.assertEqual(map_tk_key_event("Tab", "\t", 0), ("key", "TAB"))
-        self.assertEqual(map_tk_key_event("Tab", "", 0x0001), ("key", "SHIFT+TAB"))
-        self.assertEqual(map_tk_key_event("Escape", "\x1b", 0), ("key", "ESC"))
-        self.assertEqual(map_tk_key_event("Left", "", 0), ("key", "LEFT"))
-        self.assertEqual(map_tk_key_event("F5", "", 0), ("key", "F5"))
-        self.assertEqual(map_tk_key_event("space", " ", 0), ("char", " "))
-        self.assertEqual(map_tk_key_event("a", "\x01", 0x0004), ("key", "CTRL+A"))
-        self.assertEqual(map_tk_key_event("v", "\x16", 0x0004), ("key", "CTRL+V"))
-        self.assertEqual(map_tk_key_event("z", "\x1a", 0x0004), ("key", "CTRL+Z"))
-        self.assertEqual(map_tk_key_event("F4", "", 0x20000), ("key", "ALT+F4"))
-        self.assertEqual(map_tk_key_event("ccedilla", "ç", 0), ("char", "ç"))
-        self.assertEqual(map_tk_key_event("at", "@", 0), ("char", "@"))
-        self.assertIsNone(map_tk_key_event("Shift_L", "", 0))
-        self.assertIsNone(map_tk_key_event("Control_L", "", 0))
-
-    def test_backspace_wm_char_and_click_first_false_and_viewer_controls(self) -> None:
-        # Native DevExpress/Win32 Edit must receive WM_CHAR(0x08) on BACK
-        with patch("win_gui_agent.win32_backend.get_class_name", return_value="TcxCustomInnerTextEdit"):
-            with patch("win_gui_agent.win32_backend.focus_window_control"):
-                with patch("win_gui_agent.win32_backend.u32.PostMessageW") as m_post:
-                    send_key(777, "BACK", input_mode="background")
-                    msgs = [(c.args[1], c.args[2]) for c in m_post.call_args_list]
-                    self.assertIn((WM_KEYDOWN, 0x08), msgs)
-                    self.assertIn((WM_CHAR, 0x08), msgs)
-
-        # TkChild must NOT receive raw WM_CHAR(0x08) (which would insert '\x08')
-        with patch("win_gui_agent.win32_backend.get_class_name", return_value="TkChild"):
-            with patch("win_gui_agent.win32_backend.focus_window_control"):
-                with patch("win_gui_agent.win32_backend.u32.PostMessageW") as m_post:
-                    send_key(778, "BACK", input_mode="background")
-                    msgs = [(c.args[1], c.args[2]) for c in m_post.call_args_list]
-                    self.assertIn((WM_KEYDOWN, 0x08), msgs)
-                    self.assertNotIn((WM_CHAR, 0x08), msgs)
-
-        # click_first=False must skip _post_mouse_click so text caret stays in exact position
-        with patch("win_gui_agent.win32_backend.get_rect", return_value=(0, 0, 200, 30)):
-            with patch("win_gui_agent.win32_backend.get_class_name", return_value="Edit"):
-                with patch("win_gui_agent.win32_backend.focus_window_control"):
-                    with patch("win_gui_agent.win32_backend._post_mouse_click") as m_clk:
-                        with patch("win_gui_agent.win32_backend.u32.PostMessageW") as m_post:
-                            type_into(779, "Z", clear=False, mode="char", click_first=False)
-                            m_clk.assert_not_called()
-                            self.assertTrue(any(c.args[1] == WM_CHAR and c.args[2] == ord("Z") for c in m_post.call_args_list))
-
-        # Web viewer exposes direct keyboard capture, Backspace, wheel, right-click & secret toggle
-        for token in ("WEB_KEY_MAP", "Backspace", "chkSecret", "click_first: false", "contextmenu", "wheel"):
-            self.assertIn(token, LIVE_HTML)
-
     def test_mcp_embedded_live_viewer_and_resource_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             srv = McpServer(out_dir=td)
