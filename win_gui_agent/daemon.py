@@ -1773,7 +1773,7 @@ class SessionManager:
                 )
             safe = _safe_name(key)
             if safe != key:
-                safe = f"{safe}_{hashlib.sha1(key.encode('utf-8')).hexdigest()[:6]}"
+                safe = f"{safe}_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:6]}"
             sub = self.base_out_dir / f"session_{safe}"
             self.sessions[key] = GuiSessionController(sub, policy=self.policy)
             return self.sessions[key]

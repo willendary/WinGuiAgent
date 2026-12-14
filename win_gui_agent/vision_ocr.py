@@ -267,7 +267,7 @@ def shutdown_ocr_worker() -> None:
 
 def _image_fast_hash(img: Image.Image) -> str:
     thumb = img.convert("L").resize((128, 128), Image.Resampling.BILINEAR)
-    return hashlib.sha1(thumb.tobytes() + f"{img.width}x{img.height}".encode()).hexdigest()
+    return hashlib.sha256(thumb.tobytes() + f"{img.width}x{img.height}".encode()).hexdigest()
 
 
 def run_windows_ocr(

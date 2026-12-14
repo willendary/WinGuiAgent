@@ -31,11 +31,11 @@ def _auth_headers(token: str | None = None, *, is_json: bool = False) -> dict[st
 
 
 def _post(port: int, path: str, payload: dict[str, Any], token: str | None = None) -> dict[str, Any]:
-    url = f"http://127.0.0.1:{port}{path}"
+    url = f"http://127.0.0.1:{int(port)}{path}"
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=_auth_headers(token, is_json=True), method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=220) as resp:
+        with urllib.request.urlopen(req, timeout=220) as resp:  # nosec B310 - scheme fixed to http://127.0.0.1
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
@@ -43,9 +43,9 @@ def _post(port: int, path: str, payload: dict[str, Any], token: str | None = Non
 
 
 def _get(port: int, path: str, token: str | None = None) -> dict[str, Any]:
-    url = f"http://127.0.0.1:{port}{path}"
+    url = f"http://127.0.0.1:{int(port)}{path}"
     req = urllib.request.Request(url, headers=_auth_headers(token, is_json=False), method="GET")
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=30) as resp:  # nosec B310 - scheme fixed to http://127.0.0.1
         return json.loads(resp.read().decode("utf-8"))
 
 

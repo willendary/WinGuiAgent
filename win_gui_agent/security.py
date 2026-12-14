@@ -234,15 +234,17 @@ class SecurityPolicy:
 
 def redact_password_regions(img: Image.Image, elements: list[dict[str, Any]]) -> Image.Image:
     """Mask bounding boxes of any control marked `is_password=True` before saving or returning images."""
-    pw_boxes = [el.get("rel_rect") for el in elements if el.get("is_password") and el.get("rel_rect")]
+    pw_boxes: list[list[Any] | tuple[Any, ...]] = []
+    for el in elements:
+        rect = el.get("rel_rect")
+        if el.get("is_password") and isinstance(rect, (list, tuple)) and len(rect) == 4:
+            pw_boxes.append(rect)
     if not pw_boxes:
         return img
     out = img.convert("RGB").copy()
     draw = ImageDraw.Draw(out)
     w, h = out.size
     for rect in pw_boxes:
-        if len(rect) != 4:
-            continue
         x1 = max(0, min(w - 1, int(rect[0])))
         y1 = max(0, min(h - 1, int(rect[1])))
         x2 = max(x1 + 1, min(w, int(rect[2])))

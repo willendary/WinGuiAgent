@@ -93,7 +93,8 @@ class AppProfile:
         is_legacy_sky = any(k in data for k in ("reg_base_key", "fb_port", "isql_path", "gfix_path", "extra_dbs"))
         sandbox_kind = str(data.get("sandbox") or ("firebird_sky" if is_legacy_sky else "none"))
 
-        fb_raw = data.get("firebird_sky") if isinstance(data.get("firebird_sky"), dict) else (data if is_legacy_sky else {})
+        fb_sec = data.get("firebird_sky")
+        fb_raw: dict[str, Any] = fb_sec if isinstance(fb_sec, dict) else (data if is_legacy_sky else {})
         extras: list[ExtraDbSpec] = []
         raw_extras = fb_raw.get("extra_dbs")
         if isinstance(raw_extras, dict):
@@ -120,7 +121,8 @@ class AppProfile:
             temp_root=str(fb_raw.get("temp_root", FirebirdSkyConfig.temp_root)),
         )
 
-        td_raw = data.get("tempdir") if isinstance(data.get("tempdir"), dict) else {}
+        td_sec = data.get("tempdir")
+        td_raw: dict[str, Any] = td_sec if isinstance(td_sec, dict) else {}
         td_cfg = TempDirConfig(
             temp_root=str(td_raw.get("temp_root", "")),
             seed_files=[str(p) for p in td_raw.get("seed_files", [])],
@@ -130,7 +132,8 @@ class AppProfile:
             env_dir_vars=[str(v) for v in td_raw.get("env_dir_vars", [])],
         )
 
-        sq_raw = data.get("sqlite") if isinstance(data.get("sqlite"), dict) else {}
+        sq_sec = data.get("sqlite")
+        sq_raw: dict[str, Any] = sq_sec if isinstance(sq_sec, dict) else {}
         sq_cfg = SqliteSandboxConfig(
             source_db=str(sq_raw.get("source_db", "")),
             extra_dbs=[str(p) for p in sq_raw.get("extra_dbs", [])],
@@ -139,7 +142,8 @@ class AppProfile:
             pass_db_arg=bool(sq_raw.get("pass_db_arg", False)),
         )
 
-        cb_raw = data.get("config_backup") if isinstance(data.get("config_backup"), dict) else {}
+        cb_sec = data.get("config_backup")
+        cb_raw: dict[str, Any] = cb_sec if isinstance(cb_sec, dict) else {}
         cb_cfg = ConfigBackupConfig(
             files=[str(p) for p in cb_raw.get("files", [])],
             reg_keys=[str(k) for k in cb_raw.get("reg_keys", [])],
@@ -225,10 +229,13 @@ class WinGuiSettings:
             src = str(candidate.resolve())
             if candidate.suffix.lower() == ".toml":
                 raw = tomllib.loads(candidate.read_text(encoding="utf-8"))
-                file_data = dict(raw.get("win_gui_agent") if isinstance(raw.get("win_gui_agent"), dict) else raw)
             else:
                 raw = json.loads(candidate.read_text(encoding="utf-8"))
-                file_data = dict(raw.get("win_gui_agent") if isinstance(raw.get("win_gui_agent"), dict) else raw)
+            sec = raw.get("win_gui_agent") if isinstance(raw, dict) else None
+            if isinstance(sec, dict):
+                file_data = dict(sec)
+            elif isinstance(raw, dict):
+                file_data = dict(raw)
 
         s = cls(config_source=src)
         for key in (
