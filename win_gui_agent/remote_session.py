@@ -236,6 +236,9 @@ class RemoteSessionController:
     def export_scenario(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._post_json("/export-scenario", payload)
 
+    def batch(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._mirror_shot(self._post_json("/batch", payload), "batch")
+
     def crash_check(self) -> dict[str, Any]:
         return self._post_json("/crash", {})
 

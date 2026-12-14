@@ -25,9 +25,10 @@ from unittest.mock import MagicMock, patch
 
 from win_gui_agent.client import _resolve_daemon_url, build_parser, main as cli_main
 from win_gui_agent.config import AppProfile, WinGuiSettings
-from win_gui_agent.daemon import SessionManager
+from win_gui_agent.daemon import GuiSessionController, SessionManager
 from win_gui_agent.doctor import run_doctor
 from win_gui_agent.errors import PolicyDeniedError
+from win_gui_agent.grounding import _propagate_password_masks
 from win_gui_agent.http_server import create_http_server
 from win_gui_agent.live_pip import build_viewer_urls, open_live_preview
 from win_gui_agent.mcp_server import McpServer
@@ -342,6 +343,119 @@ class VirtualExecutionAndSandboxTests(unittest.TestCase):
         rep = run_doctor(check_winrt=False)
         names = {c["name"] for c in rep["checks"]}
         self.assertIn("windows_sandbox", names)
+
+    def test_devexpress_parent_password_masking_propagates_and_scrubs_uia(self) -> None:
+        merged = [
+            {
+                "ref": 1,
+                "cls": "TcxTextEdit",
+                "name": "MySecret123",
+                "text": "MySecret123",
+                "is_password": False,
+                "rect": [120, 165, 361, 191],
+            },
+            {
+                "ref": 2,
+                "cls": "TcxCustomInnerTextEdit",
+                "name": "***",
+                "text": "***",
+                "is_password": True,
+                "rect": [123, 168, 359, 186],
+            },
+            {
+                "ref": 3,
+                "cls": "TcxComboBox",
+                "name": "SKY",
+                "text": "SKY",
+                "is_password": False,
+                "rect": [120, 124, 361, 150],
+            },
+        ]
+        uia_lines = [
+            "EditControl cls='TcxTextEdit' name='MySecret123' rect=(120,165,361,191)",
+            "ComboBoxControl cls='TcxComboBox' name='SKY' rect=(120,124,361,150)",
+        ]
+        _propagate_password_masks(merged, [], uia_lines)
+        self.assertTrue(merged[0]["is_password"])
+        self.assertEqual(merged[0]["name"], "***")
+        self.assertEqual(merged[0]["text"], "***")
+        self.assertFalse(merged[2]["is_password"])
+        self.assertEqual(merged[2]["name"], "SKY")
+        self.assertNotIn("MySecret123", uia_lines[0])
+        self.assertIn("***", uia_lines[0])
+
+    def test_live_frame_nonblocking_while_sta_worker_is_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = GuiSessionController(td)
+            try:
+                cached = b"\xff\xd8CACHED_JPEG\xff\xd9"
+                ctrl._last_frame_bytes = cached
+                ctrl._last_frame_ts = 0.0  # force stale cache timestamp
+
+                gate = threading.Event()
+                entered = threading.Event()
+
+                def _slow_sta() -> str:
+                    entered.set()
+                    gate.wait(timeout=3.0)
+                    return "done"
+
+                t = threading.Thread(target=lambda: ctrl.worker.submit(_slow_sta), daemon=True)
+                t.start()
+                self.assertTrue(entered.wait(timeout=2.0))
+
+                # Must return cached frame IMMEDIATELY (0ms) instead of blocking behind _slow_sta!
+                t0 = time.perf_counter()
+                frame = ctrl.live_frame()
+                elapsed = time.perf_counter() - t0
+                self.assertEqual(frame, cached)
+                self.assertLess(elapsed, 0.2)
+
+                gate.set()
+                t.join(timeout=3.0)
+            finally:
+                ctrl.close()
+
+    def test_batch_endpoint_and_cli_parsing(self) -> None:
+        p = build_parser()
+        ns = p.parse_args(["batch", "--steps-json", '[{"action":"sleep","seconds":0.01}]', "--fast", "--no-capture-last"])
+        self.assertEqual(ns.cmd, "batch")
+        self.assertTrue(ns.fast)
+        self.assertTrue(ns.no_capture_last)
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = SessionManager(td)
+            srv = create_http_server(mgr, host="127.0.0.1", port=0)
+            port = int(srv.server_address[1])
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/batch",
+                    data=json.dumps(
+                        {
+                            "steps": [
+                                {"action": "sleep", "seconds": 0.01},
+                                {"action": "sleep", "seconds": 0.01},
+                            ],
+                            "capture_last": False,
+                            "fast": True,
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(body["passed"])
+                    self.assertEqual(body["steps_executed"], 2)
+                    self.assertEqual(body["total_steps"], 2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=3)
+                mgr.cleanup_all(close_workers=True)
 
 
 if __name__ == "__main__":

@@ -112,21 +112,27 @@ def create_http_server(
             if status >= 400:
                 self._drain_small_body()
             raw = json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self._send_security_headers()
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self._send_security_headers()
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
 
         def _send_bytes(self, status: int, content_type: str, data: bytes) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(data)))
-            self._send_security_headers()
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self._send_security_headers()
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
 
         def _check_host_and_origin(self, *, is_mutation: bool) -> None:
             if is_loopback:
@@ -442,6 +448,7 @@ def create_http_server(
                         "/assert": controller.assert_state,
                         "/query": controller.query,
                         "/export-scenario": controller.export_scenario,
+                        "/batch": controller.batch,
                     }
                     if self.path in routes:
                         self._send_json(200, routes[self.path](payload))

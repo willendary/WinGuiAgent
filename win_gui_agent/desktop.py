@@ -6,6 +6,7 @@ import ctypes
 import ctypes.wintypes as wt
 import os
 import subprocess
+import time
 import uuid
 from typing import Any
 
@@ -276,7 +277,12 @@ class IsolatedDesktop:
     def close(self) -> bool:
         self.detach_current_thread()
         if self.hdesk:
-            ok = bool(u32.CloseDesktop(self.hdesk))
+            ok = False
+            for _ in range(6):
+                ok = bool(u32.CloseDesktop(self.hdesk))
+                if ok:
+                    break
+                time.sleep(0.08)
             self.hdesk = None
             return ok
         return True

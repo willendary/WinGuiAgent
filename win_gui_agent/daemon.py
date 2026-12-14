@@ -103,16 +103,22 @@ class _UiWorkerThread(threading.Thread):
         self._tasks: queue.Queue[Any] = queue.Queue()
         self._closed = False
         self._close_lock = threading.Lock()
+        self._active_tasks = 0
         self.start()
 
     @property
     def closed(self) -> bool:
         return self._closed
 
+    @property
+    def is_busy(self) -> bool:
+        return self._active_tasks > 0 or not self._tasks.empty()
+
     def submit(self, fn: Callable[[], Any]) -> Any:
         with self._close_lock:
             if self._closed or not self.is_alive():
                 raise RuntimeError("Worker STA da sessao ja foi encerrado.")
+            self._active_tasks += 1
             fut: Future = Future()
             self._tasks.put((fn, fut))
         return fut.result(timeout=200)
@@ -137,6 +143,9 @@ class _UiWorkerThread(threading.Thread):
                     fut.set_result(fn())
                 except BaseException as exc:  # noqa: BLE001
                     fut.set_exception(exc)
+                finally:
+                    with self._close_lock:
+                        self._active_tasks = max(0, self._active_tasks - 1)
 
 
 class GuiSessionController:
@@ -363,11 +372,25 @@ class GuiSessionController:
 
     def start(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._check_policy("start", payload)
+        settings_now = WinGuiSettings.load()
+        use_isolated = (
+            bool(payload["isolated_desktop"])
+            if "isolated_desktop" in payload
+            else bool(settings_now.isolated_desktop)
+        )
 
-        def _do() -> dict[str, Any]:
-            if self.root_pid is not None or self.sandbox is not None:
-                self._cleanup_sync()
+        # Clean prior state and recreate a fresh STA worker thread before binding a new IsolatedDesktop
+        # (Win32 SetThreadDesktop fails on any thread that already created hidden COM/UIA windows).
+        if self.root_pid is not None or self.sandbox is not None or self.isolated_desktop is not None:
+            if not self.worker.closed and self.worker.is_alive():
+                self.worker.submit(self._cleanup_sync)
+        if use_isolated or self.worker.closed or not self.worker.is_alive():
+            old_worker = self.worker
+            self.worker = _UiWorkerThread()
+            if not old_worker.closed:
+                old_worker.close(timeout=3.0)
 
+        def _launch() -> tuple[str, list[str], dict[str, Any] | None, dict[str, Any]]:
             profile_path = payload.get("profile")
             profile = AppProfile.from_json(profile_path) if profile_path else AppProfile()
 
@@ -377,7 +400,6 @@ class GuiSessionController:
                 profile.cwd = str(payload["cwd"])
             if payload.get("input_mode"):
                 profile.input_mode = str(payload["input_mode"])
-            settings_now = WinGuiSettings.load()
             if "no_steal" in payload:
                 profile.no_steal = bool(payload["no_steal"])
             else:
@@ -387,7 +409,6 @@ class GuiSessionController:
             if isinstance(payload.get("env"), dict):
                 profile.env.update({str(k): str(v) for k, v in payload["env"].items()})
 
-            # Sandbox selection (generic default = 'none'; explicit flags auto-select matching provider)
             if payload.get("sandbox"):
                 profile.sandbox = str(payload["sandbox"])
             if payload.get("source_fdb"):
@@ -422,7 +443,6 @@ class GuiSessionController:
                 exe_str = str(exe_candidate.resolve())
                 default_cwd = str(exe_candidate.resolve().parent)
             else:
-                # Allow system executables on PATH (e.g. 'notepad.exe', 'calc.exe', 'mspaint.exe')
                 import shutil
 
                 resolved = shutil.which(profile.exe_path)
@@ -445,15 +465,12 @@ class GuiSessionController:
 
             cwd = profile.cwd or self.sandbox.launch_cwd() or default_cwd
             desktop_info: dict[str, Any] | None = None
-            use_isolated = (
-                bool(payload["isolated_desktop"])
-                if "isolated_desktop" in payload
-                else bool(settings_now.isolated_desktop)
-            )
             if use_isolated:
                 desk = IsolatedDesktop()
                 desktop_info = desk.create()
-                desk.attach_current_thread()
+                if not desk.attach_current_thread():
+                    desk.close()
+                    raise OSError(f"SetThreadDesktop falhou ao anexar worker ao desktop isolado {desk.full_name!r}.")
                 self.isolated_desktop = desk
                 self.proc = None
                 self.root_pid = desk.launch_process(cmd, cwd=cwd, env=env)
@@ -491,11 +508,16 @@ class GuiSessionController:
                     "wait_s": float(payload.get("wait_s", 2.0)),
                 }
             )
+            return exe_str, cmd, desktop_info, sb_info
 
-            wait_s = float(payload.get("wait_s", 2.0))
-            if wait_s > 0:
-                time.sleep(wait_s)
+        exe_str, cmd, desktop_info, sb_info = self.worker.submit(_launch)
 
+        # Sleep OUTSIDE the STA worker so live_frame / PiP / MJPEG stream stays 100% responsive during app boot!
+        wait_s = float(payload.get("wait_s", 2.0))
+        if wait_s > 0:
+            time.sleep(wait_s)
+
+        def _post_launch() -> dict[str, Any]:
             if payload.get("record_video"):
                 def _cap_vid():
                     if not self._is_target_alive():
@@ -522,6 +544,7 @@ class GuiSessionController:
                 prefer_gpu=bool(payload.get("prefer_gpu", False)),
                 max_depth=4,
                 max_nodes=100,
+                include_uia=not bool(payload.get("fast", False)),
             )
             self._record_event("start", f"Iniciado {pathlib.Path(exe_str).name} (PID={self.root_pid})", snap=snap)
             return {
@@ -536,7 +559,7 @@ class GuiSessionController:
                 **snap,
             }
 
-        return self.worker.submit(_do)
+        return self.worker.submit(_post_launch)
 
     def attach(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Attach to an already-running Windows application by PID, process name, window title, or class."""
@@ -619,6 +642,7 @@ class GuiSessionController:
         add_unmatched_ocr: bool = False,
         include_delta: bool = False,
         compact_elements_only: bool = False,
+        include_uia: bool = True,
     ) -> dict[str, Any]:
         pids = self._require_pids()
         wins = enum_all_windows(pids=pids)
@@ -634,7 +658,7 @@ class GuiSessionController:
             entry = dict(w)
             prev_els = self._elements_cache.get(w["hwnd"], [])
             elements, win32_children, uia_lines = collect_elements(
-                w["hwnd"], max_depth=max_depth, max_nodes=max_nodes
+                w["hwnd"], max_depth=max_depth, max_nodes=max_nodes, include_uia=include_uia
             )
 
             img = None
@@ -733,6 +757,7 @@ class GuiSessionController:
                 add_unmatched_ocr=bool(payload.get("add_unmatched_ocr", False)),
                 include_delta=bool(payload.get("delta", False)),
                 compact_elements_only=bool(payload.get("compact_only", False)),
+                include_uia=not bool(payload.get("fast", False)),
             )
         )
 
@@ -908,24 +933,28 @@ class GuiSessionController:
 
             if res.get("screen_xy"):
                 self.last_click = {"screen_xy": res["screen_xy"], "ts": time.time()}
-            wait_after = float(payload.get("wait_after", 0.6))
-            if wait_after > 0:
-                time.sleep(wait_after)
-            out: dict[str, Any] = {"action": "click", "window": w, "detail": res}
-            snap = None
-            if payload.get("capture", True):
-                snap = self._inspect_sync(
+            return w, res, target_desc
+
+        w, res, target_desc = self.worker.submit(_do)
+        wait_after = float(payload.get("wait_after", 0.6))
+        if wait_after > 0:
+            time.sleep(wait_after)
+        out: dict[str, Any] = {"action": "click", "window": w, "detail": res}
+        snap = None
+        if payload.get("capture", True):
+            snap = self.worker.submit(
+                lambda: self._inspect_sync(
                     capture=True,
                     annotate=bool(payload.get("annotate", True)),
                     max_depth=4,
                     max_nodes=80,
                     include_raw_trees=False,
+                    include_uia=not bool(payload.get("fast", False)),
                 )
-                out["state"] = snap
-            self._record_event("click", f"{w['cls']} -> {target_desc}", window_cls=w["cls"], snap=snap)
-            return out
-
-        return self.worker.submit(_do)
+            )
+            out["state"] = snap
+        self._record_event("click", f"{w['cls']} -> {target_desc}", window_cls=w["cls"], snap=snap)
+        return out
 
     def hover(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._check_policy("hover", payload)
@@ -1089,9 +1118,6 @@ class GuiSessionController:
             self.perf.record("type", self._active_pids(), latency_ms=(time.perf_counter() - t_type0) * 1000.0)
             if res.get("screen_xy"):
                 self.last_click = {"screen_xy": res["screen_xy"], "ts": time.time()}
-            wait_after = float(payload.get("wait_after", 0.4))
-            if wait_after > 0:
-                time.sleep(wait_after)
             preview = "***" if secret else text
             rec_type: dict[str, Any] = {
                 "action": "type",
@@ -1106,20 +1132,31 @@ class GuiSessionController:
             if payload.get("ref") is not None and not any(k in rec_type for k in ("name", "automation_id", "control_type", "x")):
                 rec_type["ref"] = payload["ref"]
             self.recorded_steps.append(rec_type)
-            out: dict[str, Any] = {
-                "action": "type",
-                "text_preview": preview,
-                "window": w,
-                "detail": res,
-            }
-            snap = None
-            if payload.get("capture", True):
-                snap = self._inspect_sync(capture=True, annotate=True, include_raw_trees=False)
-                out["state"] = snap
-            self._record_event("type", f"{w['cls']} <- {preview!r}", window_cls=w["cls"], snap=snap)
-            return out
+            return w, res, preview
 
-        return self.worker.submit(_do)
+        w, res, preview = self.worker.submit(_do)
+        wait_after = float(payload.get("wait_after", 0.4))
+        if wait_after > 0:
+            time.sleep(wait_after)
+        out: dict[str, Any] = {
+            "action": "type",
+            "text_preview": preview,
+            "window": w,
+            "detail": res,
+        }
+        snap = None
+        if payload.get("capture", True):
+            snap = self.worker.submit(
+                lambda: self._inspect_sync(
+                    capture=True,
+                    annotate=True,
+                    include_raw_trees=False,
+                    include_uia=not bool(payload.get("fast", False)),
+                )
+            )
+            out["state"] = snap
+        self._record_event("type", f"{w['cls']} <- {preview!r}", window_cls=w["cls"], snap=snap)
+        return out
 
     def key(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._check_policy("key", payload)
@@ -1140,18 +1177,26 @@ class GuiSessionController:
             no_steal = bool(payload["no_steal"]) if "no_steal" in payload else self.no_steal
             res = send_key(target, key_name, input_mode=eff, no_steal=no_steal)
             self.recorded_steps.append({"action": "key", "window_cls": w["cls"], "key": key_name})
-            wait_after = float(payload.get("wait_after", 0.5))
-            if wait_after > 0:
-                time.sleep(wait_after)
-            out: dict[str, Any] = {"action": "key", "window": w, "detail": res}
-            snap = None
-            if payload.get("capture", True):
-                snap = self._inspect_sync(capture=True, annotate=True, include_raw_trees=False)
-                out["state"] = snap
-            self._record_event("key", f"{w['cls']} -> {key_name}", window_cls=w["cls"], snap=snap)
-            return out
+            return w, res, key_name
 
-        return self.worker.submit(_do)
+        w, res, key_name = self.worker.submit(_do)
+        wait_after = float(payload.get("wait_after", 0.5))
+        if wait_after > 0:
+            time.sleep(wait_after)
+        out: dict[str, Any] = {"action": "key", "window": w, "detail": res}
+        snap = None
+        if payload.get("capture", True):
+            snap = self.worker.submit(
+                lambda: self._inspect_sync(
+                    capture=True,
+                    annotate=True,
+                    include_raw_trees=False,
+                    include_uia=not bool(payload.get("fast", False)),
+                )
+            )
+            out["state"] = snap
+        self._record_event("key", f"{w['cls']} -> {key_name}", window_cls=w["cls"], snap=snap)
+        return out
 
     def menu(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._check_policy("menu", payload)
@@ -1661,11 +1706,141 @@ class GuiSessionController:
         self._record_event("query", f"SQL rc={res.get('returncode')}: {sql[:90]}")
         return res
 
+    def batch(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Execute a sequence of actions in one round-trip, skipping heavy intermediate captures."""
+        steps = payload.get("steps")
+        if not isinstance(steps, list) or not steps:
+            raise InvalidArgumentError("Parametro 'steps' deve ser uma lista nao vazia de acoes.")
+        stop_on_error = bool(payload.get("stop_on_error", True))
+        capture_last = bool(payload.get("capture_last", True))
+        fast_default = bool(payload.get("fast", False))
+
+        dispatch: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+            "click": self.click,
+            "type": self.type_text,
+            "key": self.key,
+            "hover": self.hover,
+            "drag": self.drag,
+            "scroll": self.scroll,
+            "menu": self.menu,
+            "window": self.window,
+            "select": self.select_option,
+            "checkbox": self.set_checkbox,
+            "table": self.read_table,
+            "file_dialog": self.file_dialog,
+            "clipboard": self.clipboard,
+            "wait": self.wait,
+            "inspect": self.inspect,
+            "assert": self.assert_state,
+            "lint": self.lint,
+            "perf": self.perf_summary,
+            "query": self.query,
+        }
+
+        t_all = time.perf_counter()
+        results: list[dict[str, Any]] = []
+        passed = True
+        for idx, raw_step in enumerate(steps):
+            if not isinstance(raw_step, dict) or not raw_step.get("action"):
+                raise InvalidArgumentError(f"Passo #{idx + 1} invalido: informe um objeto com campo 'action'.")
+            step = dict(raw_step)
+            act = str(step.pop("action")).strip().lower()
+            t0 = time.perf_counter()
+            try:
+                if act == "sleep":
+                    time.sleep(max(0.0, float(step.get("seconds", step.get("wait_s", 0.5)))))
+                    r: dict[str, Any] = {"action": "sleep", "slept_s": float(step.get("seconds", step.get("wait_s", 0.5)))}
+                elif act == "crash":
+                    r = self.crash_check()
+                elif act in dispatch:
+                    if act in ("click", "type", "key", "hover", "drag", "scroll", "menu", "window", "select", "checkbox"):
+                        step.setdefault("capture", False)
+                        if fast_default:
+                            step.setdefault("fast", True)
+                            if act == "click":
+                                step.setdefault("self_heal", False)
+                                step.setdefault("wait_after", 0.25)
+                            elif act == "type":
+                                step.setdefault("wait_after", 0.1)
+                            elif act == "key":
+                                step.setdefault("wait_after", 0.2)
+                    elif act == "inspect" and fast_default:
+                        step.setdefault("fast", True)
+                    r = dispatch[act](step)
+                else:
+                    raise InvalidArgumentError(f"Acao desconhecida em batch passo #{idx + 1}: {act!r}")
+
+                step_ok = r.get("passed", True) if act == "assert" else True
+                if not step_ok:
+                    passed = False
+                results.append(
+                    {
+                        "step": idx + 1,
+                        "action": act,
+                        "ok": bool(step_ok),
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                        "result": r,
+                    }
+                )
+                if not step_ok and stop_on_error:
+                    break
+            except Exception as exc:  # noqa: BLE001
+                passed = False
+                results.append(
+                    {
+                        "step": idx + 1,
+                        "action": act,
+                        "ok": False,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                        "error": str(exc),
+                    }
+                )
+                if stop_on_error:
+                    break
+
+        final_state = None
+        if capture_last and self._is_target_alive():
+            try:
+                final_state = self.inspect(
+                    {
+                        "capture": True,
+                        "annotate": True,
+                        "compact_only": True,
+                        "include_raw_trees": False,
+                        "fast": fast_default,
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                final_state = None
+
+        return {
+            "passed": passed,
+            "steps_executed": len(results),
+            "total_steps": len(steps),
+            "elapsed_ms": round((time.perf_counter() - t_all) * 1000.0, 1),
+            "results": results,
+            "state": final_state,
+        }
+
     def live_frame(self, max_w: int = 1080, som: bool = False) -> bytes:
-        with self._frame_lock:
+        now = time.time()
+        key = f"{max_w}:{int(som)}"
+        # Fast-path 1: fresh cached frame
+        if self._last_frame_bytes and self._last_frame_key == key and (now - self._last_frame_ts) < 0.16:
+            return self._last_frame_bytes
+        # Fast-path 2: never clog STA queue while an action is executing — serve latest frame immediately!
+        if self.worker.is_busy and self._last_frame_bytes:
+            return self._last_frame_bytes
+
+        # Non-blocking capture lock prevents concurrent PiP/browser clients from piling up
+        acquired = self._frame_lock.acquire(blocking=False)
+        if not acquired:
+            return self._last_frame_bytes or capture_placeholder_frame("WinGuiAgent: capturando frame...")
+        try:
             now = time.time()
-            key = f"{max_w}:{int(som)}"
-            if self._last_frame_bytes and self._last_frame_key == key and (now - self._last_frame_ts) < 0.18:
+            if self._last_frame_bytes and self._last_frame_key == key and (now - self._last_frame_ts) < 0.16:
+                return self._last_frame_bytes
+            if self.worker.is_busy and self._last_frame_bytes:
                 return self._last_frame_bytes
 
             def _do() -> bytes:
@@ -1683,6 +1858,8 @@ class GuiSessionController:
             self._last_frame_key = key
             self._last_frame_ts = time.time()
             return frame
+        finally:
+            self._frame_lock.release()
 
     def events_snapshot(self) -> dict[str, Any]:
         return {

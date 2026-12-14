@@ -208,6 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--grid", action="store_true")
     sp.add_argument("--ocr-enrich", action="store_true")
     sp.add_argument("--prefer-gpu", action="store_true")
+    sp.add_argument("--fast", action="store_true", help="Skip recursive UIA tree walk for ultra-fast Win32/Delphi startup.")
 
     sp = sub.add_parser("attach", help="Attach to an already-running app (does not kill it on stop).")
     _add_session_opts(sp)
@@ -237,6 +238,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--add-ocr-targets", action="store_true")
     sp.add_argument("--delta", action="store_true")
     sp.add_argument("--compact", action="store_true")
+    sp.add_argument("--fast", action="store_true", help="Win32-only fast inspection (skips slow UIA recursion on Delphi/VCL).")
     sp.add_argument("--screen-fallback", action="store_true")
     sp.add_argument("--prefer-gpu", action="store_true")
 
@@ -549,6 +551,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--name")
     sp.add_argument("--out")
 
+    sp = sub.add_parser("batch", help="Execute multiple GUI actions in a single fast round-trip (skips intermediate captures).")
+    _add_session_opts(sp)
+    sp.add_argument("--steps-json", help="Inline JSON array of step objects, e.g. '[{\"action\":\"type\",...}]'.")
+    sp.add_argument("--file", dest="steps_file", help="Path to JSON file containing a steps array (or {steps:[...]}).")
+    sp.add_argument("--fast", action="store_true", help="Enable Win32-first fast mode & shorter waits inside batch.")
+    sp.add_argument("--no-capture-last", action="store_true", help="Do not capture a final inspect screenshot after batch.")
+    sp.add_argument("--continue-on-error", action="store_true", help="Continue remaining steps if a step fails.")
+
     sp = sub.add_parser("record", help="Launch exe, record human clicks + keyboard (+ F9 baseline) -> JSON scenario.")
     sp.add_argument("--exe", required=True)
     sp.add_argument("--out", required=True)
@@ -730,6 +740,7 @@ def main(argv: list[str] | None = None) -> int:
                 "grid": args.grid,
                 "ocr_enrich": args.ocr_enrich,
                 "prefer_gpu": args.prefer_gpu,
+                "fast": args.fast,
             }
             if args.remote_url:
                 start_payload["remote_url"] = args.remote_url
@@ -775,6 +786,7 @@ def main(argv: list[str] | None = None) -> int:
                     "include_raw_trees": not args.compact,
                     "allow_screen_fallback": args.screen_fallback,
                     "prefer_gpu": args.prefer_gpu,
+                    "fast": args.fast,
                 },
             )
         elif args.cmd == "screenshot":
@@ -793,6 +805,7 @@ def main(argv: list[str] | None = None) -> int:
                     "crop_dwm": not args.no_crop_dwm,
                     "allow_screen_fallback": args.screen_fallback,
                     "prefer_gpu": args.prefer_gpu,
+                    "fast": args.fast,
                 },
             )
         elif args.cmd == "crop":
@@ -1225,6 +1238,27 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if res.get("passed") else 2
         elif args.cmd == "export-scenario":
             res = _post(args.port, "/export-scenario", {"session": sess, "name": args.name, "out_path": args.out})
+        elif args.cmd == "batch":
+            if args.steps_file:
+                raw_b = json.loads(pathlib.Path(args.steps_file).read_text(encoding="utf-8"))
+                steps_list = raw_b["steps"] if isinstance(raw_b, dict) and "steps" in raw_b else raw_b
+            elif args.steps_json:
+                steps_list = json.loads(args.steps_json)
+            else:
+                raise ValueError("Informe --steps-json ou --file para wga batch.")
+            res = _post(
+                args.port,
+                "/batch",
+                {
+                    "session": sess,
+                    "steps": steps_list,
+                    "fast": bool(args.fast),
+                    "capture_last": not bool(args.no_capture_last),
+                    "stop_on_error": not bool(args.continue_on_error),
+                },
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("passed") else 2
         elif args.cmd == "crash":
             res = _post(args.port, "/crash", {"session": sess})
         elif args.cmd == "madexcept":

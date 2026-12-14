@@ -70,10 +70,20 @@ def _rect_iou(a: list[int], b: list[int]) -> float:
     return inter / float(area_a + area_b - inter)
 
 
-def _safe_uia_value(node: Any) -> str:
+_VALUE_PATTERN_TYPES = {
+    "EditControl",
+    "ComboBoxControl",
+    "DocumentControl",
+    "SpinnerControl",
+}
+
+
+def _safe_uia_value(node: Any, control_type: str = "") -> str:
     try:
         if getattr(node, "IsPassword", False):
             return "***"
+        if control_type and control_type not in _VALUE_PATTERN_TYPES:
+            return ""
         vp = node.GetValuePattern()
         if vp is not None:
             return str(vp.Value or "")
@@ -82,11 +92,72 @@ def _safe_uia_value(node: Any) -> str:
     return ""
 
 
+def _propagate_password_masks(
+    merged: list[dict[str, Any]],
+    win32_children: list[dict[str, Any]],
+    uia_lines: list[str],
+) -> None:
+    """Propagate is_password=True & '***' masking to parent wrappers (e.g. DevExpress TcxTextEdit)."""
+    pw_rects: list[list[int]] = []
+    for el in merged:
+        if el.get("is_password") and el.get("rect"):
+            pw_rects.append(el["rect"])
+    for c in win32_children:
+        if c.get("is_password") and c.get("rect"):
+            pw_rects.append(c["rect"])
+    if not pw_rects:
+        return
+
+    leaked_texts: set[str] = set()
+    for el in merged:
+        if el.get("is_password"):
+            el["name"] = "***"
+            el["text"] = "***"
+            continue
+        r = el.get("rect")
+        if not r or len(r) != 4:
+            continue
+        ew = max(1, r[2] - r[0])
+        eh = max(1, r[3] - r[1])
+        ea = ew * eh
+        for pr in pw_rects:
+            pw = max(1, pr[2] - pr[0])
+            ph = max(1, pr[3] - pr[1])
+            pa = pw * ph
+            # Wrapper strictly or tightly enclosing the password edit (e.g. TcxTextEdit around TcxCustomInnerTextEdit)
+            if (
+                r[0] <= pr[0] + 4
+                and r[1] <= pr[1] + 4
+                and r[2] >= pr[2] - 4
+                and r[3] >= pr[3] - 4
+                and (pr[0] - r[0]) <= 24
+                and (pr[1] - r[1]) <= 24
+                and (r[2] - pr[2]) <= 28
+                and (r[3] - pr[3]) <= 24
+                and ea <= pa * 3.0
+            ):
+                for key in ("name", "text"):
+                    val = str(el.get(key) or "").strip()
+                    if val and val != "***":
+                        leaked_texts.add(val)
+                el["is_password"] = True
+                el["name"] = "***"
+                el["text"] = "***"
+                break
+
+    if leaked_texts and uia_lines:
+        for i, line in enumerate(uia_lines):
+            for secret_val in leaked_texts:
+                if secret_val in line:
+                    uia_lines[i] = line.replace(secret_val, "***")
+
+
 def collect_elements(
     parent_hwnd: int,
     max_depth: int = 5,
     max_nodes: int = 120,
     include_text_labels: bool = False,
+    include_uia: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     """Collect unified, deduplicated elements (Win32 + UIA) with Set-of-Mark refs, plus raw Win32 & UIA dump."""
     vl, vt, vr, vb = get_visual_rect(parent_hwnd)
@@ -99,73 +170,74 @@ def collect_elements(
     merged: list[dict[str, Any]] = []
     seen_hwnds: set[int] = set()
 
-    # 1. Walk UIA tree
-    try:
-        root = auto.ControlFromHandle(parent_hwnd)
+    # 1. Walk UIA tree (skippable via include_uia=False for ultra-fast Win32/Delphi inspection)
+    if include_uia:
+        try:
+            root = auto.ControlFromHandle(parent_hwnd)
 
-        def walk(node: Any, depth: int) -> None:
-            if depth > max_depth or len(uia_lines) >= max_nodes:
-                return
-            try:
-                children = node.GetChildren()
-            except Exception:  # noqa: BLE001
-                return
-            for ch in children:
-                if len(uia_lines) >= max_nodes:
+            def walk(node: Any, depth: int) -> None:
+                if depth > max_depth or len(uia_lines) >= max_nodes:
                     return
                 try:
-                    ct = ch.ControlTypeName or ""
-                    nm = (ch.Name or "").strip()
-                    cls = ch.ClassName or ""
-                    aid = (ch.AutomationId or "").strip()
-                    nh = int(ch.NativeWindowHandle or 0)
-                    r = ch.BoundingRectangle
-                    rect = [int(r.left), int(r.top), int(r.right), int(r.bottom)]
-                    aid_part = f" aid={aid!r}" if aid else ""
-                    uia_lines.append(
-                        f"{'  ' * depth}{ct} cls={cls!r}{aid_part} name={nm[:60]!r} "
-                        f"rect=({rect[0]},{rect[1]},{rect[2]},{rect[3]})"
-                    )
-
-                    w = rect[2] - rect[0]
-                    h = rect[3] - rect[1]
-                    if w >= 6 and h >= 6 and not getattr(ch, "IsOffscreen", False):
-                        rel = [rect[0] - vl, rect[1] - vt, rect[2] - vl, rect[3] - vt]
-                        is_interactive = ct in INTERACTIVE_UIA_TYPES
-                        is_label = include_text_labels and ct == "TextControl" and bool(nm)
-                        # Skip gigantic wrapper containers unless they are editable documents
-                        too_big = (w * h) > (win_area * 0.85) and ct not in ("EditControl", "DocumentControl")
-                        if (is_interactive or is_label) and not too_big:
-                            w32 = win32_by_hwnd.get(nh) if nh else None
-                            if nh:
-                                seen_hwnds.add(nh)
-                            val = _safe_uia_value(ch)
-                            text_val = w32["text"] if (w32 and w32.get("text")) else (val or nm)
-                            merged.append(
-                                {
-                                    "source": "win32+uia" if w32 else "uia",
-                                    "hwnd": nh,
-                                    "child_idx": w32["idx"] if w32 else None,
-                                    "control_type": ct,
-                                    "cls": cls or (w32["cls"] if w32 else ""),
-                                    "name": nm or (w32["text"] if w32 else ""),
-                                    "text": text_val,
-                                    "automation_id": aid,
-                                    "enabled": bool(ch.IsEnabled),
-                                    "is_password": bool(getattr(ch, "IsPassword", False) or (w32 and w32.get("is_password"))),
-                                    "rect": rect,
-                                    "rel_rect": rel,
-                                    "center_screen": [(rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2],
-                                    "center_rel": [(rel[0] + rel[2]) // 2, (rel[1] + rel[3]) // 2],
-                                }
-                            )
+                    children = node.GetChildren()
                 except Exception:  # noqa: BLE001
-                    pass
-                walk(ch, depth + 1)
+                    return
+                for ch in children:
+                    if len(uia_lines) >= max_nodes:
+                        return
+                    try:
+                        ct = ch.ControlTypeName or ""
+                        nm = (ch.Name or "").strip()
+                        cls = ch.ClassName or ""
+                        aid = (ch.AutomationId or "").strip()
+                        nh = int(ch.NativeWindowHandle or 0)
+                        r = ch.BoundingRectangle
+                        rect = [int(r.left), int(r.top), int(r.right), int(r.bottom)]
+                        aid_part = f" aid={aid!r}" if aid else ""
+                        uia_lines.append(
+                            f"{'  ' * depth}{ct} cls={cls!r}{aid_part} name={nm[:60]!r} "
+                            f"rect=({rect[0]},{rect[1]},{rect[2]},{rect[3]})"
+                        )
 
-        walk(root, 0)
-    except Exception as exc:  # noqa: BLE001
-        uia_lines.append(f"UIA error: {exc}")
+                        w = rect[2] - rect[0]
+                        h = rect[3] - rect[1]
+                        if w >= 6 and h >= 6 and not getattr(ch, "IsOffscreen", False):
+                            rel = [rect[0] - vl, rect[1] - vt, rect[2] - vl, rect[3] - vt]
+                            is_interactive = ct in INTERACTIVE_UIA_TYPES
+                            is_label = include_text_labels and ct == "TextControl" and bool(nm)
+                            too_big = (w * h) > (win_area * 0.85) and ct not in ("EditControl", "DocumentControl")
+                            if (is_interactive or is_label) and not too_big:
+                                w32 = win32_by_hwnd.get(nh) if nh else None
+                                if nh:
+                                    seen_hwnds.add(nh)
+                                is_pw = bool(getattr(ch, "IsPassword", False) or (w32 and w32.get("is_password")))
+                                val = "***" if is_pw else _safe_uia_value(ch, control_type=ct)
+                                text_val = "***" if is_pw else (w32["text"] if (w32 and w32.get("text")) else (val or nm))
+                                merged.append(
+                                    {
+                                        "source": "win32+uia" if w32 else "uia",
+                                        "hwnd": nh,
+                                        "child_idx": w32["idx"] if w32 else None,
+                                        "control_type": ct,
+                                        "cls": cls or (w32["cls"] if w32 else ""),
+                                        "name": "***" if is_pw else (nm or (w32["text"] if w32 else "")),
+                                        "text": text_val,
+                                        "automation_id": aid,
+                                        "enabled": bool(ch.IsEnabled),
+                                        "is_password": is_pw,
+                                        "rect": rect,
+                                        "rel_rect": rel,
+                                        "center_screen": [(rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2],
+                                        "center_rel": [(rel[0] + rel[2]) // 2, (rel[1] + rel[3]) // 2],
+                                    }
+                                )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    walk(ch, depth + 1)
+
+            walk(root, 0)
+        except Exception as exc:  # noqa: BLE001
+            uia_lines.append(f"UIA error: {exc}")
 
     # 2. Add Win32 controls not already represented by UIA (critical for Delphi/DevExpress/VCL/legacy Win32)
     for c in win32_children:
@@ -202,7 +274,10 @@ def collect_elements(
             }
         )
 
-    # 3. Sort visually (top-to-bottom bands of 12px, then left-to-right) and assign 1-based refs
+    # 3. Propagate password masking to wrapping containers (e.g. DevExpress TcxTextEdit)
+    _propagate_password_masks(merged, win32_children, uia_lines)
+
+    # 4. Sort visually (top-to-bottom bands of 12px, then left-to-right) and assign 1-based refs
     merged.sort(key=lambda e: (e["rel_rect"][1] // 12, e["rel_rect"][0]))
     for idx, el in enumerate(merged, 1):
         el["ref"] = idx
