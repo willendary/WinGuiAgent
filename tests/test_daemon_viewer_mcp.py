@@ -138,8 +138,46 @@ class DaemonViewerAndMcpTests(unittest.TestCase):
                     {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "unknown_tool", "arguments": {}}}
                 )
                 self.assertTrue(bad_resp["result"]["isError"])
+
+                res_list = srv.handle_request({"jsonrpc": "2.0", "id": 5, "method": "resources/list", "params": {}})
+                self.assertEqual(res_list["result"]["resources"], [])
             finally:
                 srv.shutdown()
+
+    def test_mcp_stdio_subprocess_roundtrip_utf8(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as td:
+            msgs = [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "gui_windows", "arguments": {"all": True, "include_image": False}},
+                    }
+                ),
+            ]
+            proc = subprocess.run(
+                [sys.executable, "-m", "win_gui_agent", "mcp", "--out-dir", td],
+                input="\n".join(msgs) + "\n",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+                check=True,
+            )
+            lines = [json.loads(ln) for ln in proc.stdout.strip().splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 3)
+            self.assertEqual(lines[0]["id"], 1)
+            self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "win-gui-agent")
+            self.assertGreaterEqual(len(lines[1]["result"]["tools"]), 20)
+            self.assertEqual(lines[2]["id"], 3)
+            self.assertFalse(lines[2]["result"]["isError"])
 
 
 if __name__ == "__main__":

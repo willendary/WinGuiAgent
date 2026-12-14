@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import pathlib
 import sys
+import tempfile
+import time
 from typing import Any
 
 from win_gui_agent import __version__
@@ -35,7 +38,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "gui_attach",
-        "description": "Attach to an already-running Windows app by PID, process_name, window_title, or window_cls.",
+        "description": "Attach to an already-running Windows app by PID, process_name, window_title, or window_cls (safe detach on stop).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -76,6 +79,22 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "gui_screenshot",
+        "description": "Capture a clean PNG screenshot (with optional Set-of-Mark or pixel grid overlay) of a target window.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_cls": {"type": "string"},
+                "window_title": {"type": "string"},
+                "filename": {"type": "string"},
+                "annotate": {"type": "boolean", "default": False},
+                "grid": {"type": "boolean", "default": False},
+                "grid_step": {"type": "integer", "default": 100},
+                "include_image": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    {
         "name": "gui_click",
         "description": "Click an element by Set-of-Mark ref, name, automation_id, ocr_text, template image, or relative (x, y).",
         "inputSchema": {
@@ -93,6 +112,7 @@ TOOLS: list[dict[str, Any]] = [
                 "image": {"type": "string"},
                 "double": {"type": "boolean", "default": False},
                 "right": {"type": "boolean", "default": False},
+                "middle": {"type": "boolean", "default": False},
                 "input_mode": {"type": "string", "enum": ["auto", "background", "uia", "foreground"]},
                 "wait_after": {"type": "number", "default": 0.6},
                 "include_image": {"type": "boolean", "default": True},
@@ -100,8 +120,8 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "gui_type",
-        "description": "Type text into a control identified by ref, name, automation_id, or (x, y).",
+        "name": "gui_hover",
+        "description": "Move/hover mouse pointer over an element (ref/name/automation_id) or relative (x, y).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -110,6 +130,24 @@ TOOLS: list[dict[str, Any]] = [
                 "ref": {"type": "integer"},
                 "name": {"type": "string"},
                 "automation_id": {"type": "string"},
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "include_image": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    {
+        "name": "gui_type",
+        "description": "Type text into a control identified by ref, name, automation_id, control_type, or (x, y).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_cls": {"type": "string"},
+                "window_title": {"type": "string"},
+                "ref": {"type": "integer"},
+                "name": {"type": "string"},
+                "automation_id": {"type": "string"},
+                "control_type": {"type": "string"},
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
                 "text": {"type": "string"},
@@ -215,6 +253,21 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "gui_find_image",
+        "description": "Locate a template icon/image inside the target window via exact FFT template matching.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_cls": {"type": "string"},
+                "window_title": {"type": "string"},
+                "template": {"type": "string"},
+                "threshold": {"type": "number", "default": 0.85},
+                "max_matches": {"type": "integer", "default": 5},
+            },
+            "required": ["template"],
+        },
+    },
+    {
         "name": "gui_diff",
         "description": "Compare current window visually against a baseline PNG and generate a 3-panel diff image.",
         "inputSchema": {
@@ -263,6 +316,7 @@ TOOLS: list[dict[str, Any]] = [
                 "text": {"type": "string"},
                 "use_ocr": {"type": "boolean", "default": False},
                 "baseline": {"type": "string"},
+                "update_baseline": {"type": "boolean", "default": False},
                 "max_diff_ratio": {"type": "number", "default": 0.01},
                 "template": {"type": "string"},
                 "threshold": {"type": "number", "default": 0.85},
@@ -274,6 +328,17 @@ TOOLS: list[dict[str, Any]] = [
         "name": "gui_crash_check",
         "description": "Inspect the active process for crashes, WER dialogs, error popups, or Delphi madExcept.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "gui_query",
+        "description": "Execute a SQL query against an active DB-backed sandbox (e.g. firebird_sky disposable copy).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sql": {"type": "string"},
+            },
+            "required": ["sql"],
+        },
     },
     {
         "name": "gui_stop",
@@ -288,23 +353,37 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-class McpServer:
-    """Stateless JSON-RPC dispatcher backed by a GuiSessionController."""
+def default_mcp_out_dir() -> pathlib.Path:
+    env_dir = os.environ.get("WINGUI_OUT_DIR", "").strip()
+    if env_dir:
+        return pathlib.Path(env_dir).resolve()
+    return (
+        pathlib.Path(tempfile.gettempdir())
+        / "win_gui_agent"
+        / "mcp_sessions"
+        / time.strftime("%Y%m%d_%H%M%S")
+    ).resolve()
 
-    def __init__(self, out_dir: str | pathlib.Path = "./runs/mcp_session") -> None:
-        self.controller = GuiSessionController(out_dir=out_dir)
+
+class McpServer:
+    """JSON-RPC 2.0 MCP server backed by a GuiSessionController."""
+
+    def __init__(self, out_dir: str | pathlib.Path | None = None) -> None:
+        resolved = pathlib.Path(out_dir).resolve() if out_dir else default_mcp_out_dir()
+        self.controller = GuiSessionController(out_dir=resolved)
 
     def _extract_preview_image(self, res: dict[str, Any]) -> pathlib.Path | None:
         # Prefer diff_png -> annotated_screenshot -> raw screenshot
-        if res.get("diff_png"):
-            p = pathlib.Path(res["diff_png"])
-            if p.is_file():
-                return p
+        for key in ("diff_png", "annotated_screenshot", "screenshot"):
+            val = res.get(key)
+            if val and pathlib.Path(val).is_file():
+                return pathlib.Path(val)
         det = res.get("details")
-        if isinstance(det, dict) and det.get("diff_png"):
-            p = pathlib.Path(det["diff_png"])
-            if p.is_file():
-                return p
+        if isinstance(det, dict):
+            for key in ("diff_png", "screenshot"):
+                val = det.get(key)
+                if val and pathlib.Path(val).is_file():
+                    return pathlib.Path(val)
         state = res.get("state") if isinstance(res.get("state"), dict) else res
         wins = state.get("windows") if isinstance(state, dict) else None
         if isinstance(wins, list) and wins:
@@ -321,7 +400,9 @@ class McpServer:
             "gui_attach": self.controller.attach,
             "gui_windows": self.controller.list_windows,
             "gui_inspect": self.controller.inspect,
+            "gui_screenshot": self.controller.screenshot,
             "gui_click": self.controller.click,
+            "gui_hover": self.controller.hover,
             "gui_type": self.controller.type_text,
             "gui_key": self.controller.key,
             "gui_scroll": self.controller.scroll,
@@ -329,9 +410,11 @@ class McpServer:
             "gui_window": self.controller.window,
             "gui_menu": self.controller.menu,
             "gui_ocr": self.controller.ocr,
+            "gui_find_image": self.controller.find_image,
             "gui_diff": self.controller.diff,
             "gui_wait": self.controller.wait,
             "gui_assert": self.controller.assert_state,
+            "gui_query": self.controller.query,
             "gui_stop": self.controller.stop,
         }
         if name == "gui_crash_check":
@@ -373,6 +456,10 @@ class McpServer:
                 result = {}
             elif method == "tools/list":
                 result = {"tools": TOOLS}
+            elif method == "resources/list":
+                result = {"resources": []}
+            elif method == "prompts/list":
+                result = {"prompts": []}
             elif method == "tools/call":
                 tname = str(params.get("name", ""))
                 targs = dict(params.get("arguments") or {})
@@ -390,7 +477,12 @@ class McpServer:
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps({"error": str(exc), "error_type": type(exc).__name__})}],
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps({"error": str(exc), "error_type": type(exc).__name__}, ensure_ascii=False),
+                            }
+                        ],
                         "isError": True,
                     },
                 }
@@ -404,8 +496,16 @@ class McpServer:
         self.controller._cleanup_sync()
 
 
-def run_mcp_stdio(out_dir: str | pathlib.Path = "./runs/mcp_session") -> None:
-    """Serve MCP JSON-RPC 2.0 line-delimited messages over stdin/stdout."""
+def run_mcp_stdio(out_dir: str | pathlib.Path | None = None) -> None:
+    """Serve MCP JSON-RPC 2.0 line-delimited UTF-8 messages over stdin/stdout."""
+    try:
+        if hasattr(sys.stdin, "reconfigure"):
+            sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
     server = McpServer(out_dir=out_dir)
     try:
         for raw_line in sys.stdin:
@@ -428,7 +528,7 @@ def run_mcp_stdio(out_dir: str | pathlib.Path = "./runs/mcp_session") -> None:
 
 
 def main() -> int:
-    out_dir = sys.argv[1] if len(sys.argv) > 1 else "./runs/mcp_session"
+    out_dir = sys.argv[1] if len(sys.argv) > 1 else None
     run_mcp_stdio(out_dir=out_dir)
     return 0
 

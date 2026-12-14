@@ -72,7 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out-dir", required=True)
 
     sp = sub.add_parser("mcp", help="Start stdio MCP (Model Context Protocol) server for AI agents.")
-    sp.add_argument("--out-dir", default="./runs/mcp_session")
+    sp.add_argument("--out-dir", default=None)
 
     sp = sub.add_parser("health", help="Check daemon health and active session.")
     sp.add_argument("--port", type=int, default=18765)

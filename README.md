@@ -79,14 +79,41 @@ win-gui-agent stop --shutdown
 win-gui-agent run .\examples\notepad_smoke.json --out-dir .\runs\notepad_test
 ```
 
-### 3. Servidor MCP para Agentes de IA
+### 3. Servidor MCP para Agentes de IA (Antigravity, OpenCode, Claude, Cursor)
 ```powershell
-win-gui-agent mcp .\runs\mcp_session
+win-gui-agent-mcp
+# ou com diretório explícito de saída:
+win-gui-agent mcp --out-dir .\runs\mcp_session
 ```
 
-### 4. Uso com Plugin Sky/Firebird (Retrocompatível)
+Exemplo de configuração MCP (`mcp_config.json` / Antigravity):
+```json
+{
+  "mcpServers": {
+    "win-gui-agent": {
+      "command": "win-gui-agent-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+Exemplo de configuração MCP (`opencode.jsonc` / OpenCode):
+```jsonc
+{
+  "mcp": {
+    "win-gui-agent": {
+      "type": "local",
+      "command": ["win-gui-agent-mcp"],
+      "enabled": true
+    }
+  }
+}
+```
+
+### 4. Uso com Plugin Firebird/Sky (Retrocompatível)
 ```powershell
-win-gui-agent start --exe "D:\sky-tag\Financeiro\bin\Financeiro.exe" --fdb "D:\Dados\sky\Dados\PR\financeiro.fdb" --wait 4
+win-gui-agent start --exe "C:\App\Sistema.exe" --fdb "C:\Dados\banco.fdb" --wait 4
 win-gui-agent query --sql "SELECT FIRST 5 * FROM RECIBOS;"
 win-gui-agent stop --shutdown
 ```
