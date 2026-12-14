@@ -18,7 +18,7 @@ import uiautomation as auto
 
 from win_gui_agent.assertions import evaluate_assertion
 from win_gui_agent.audits import run_a11y_audit, run_responsive_audit
-from win_gui_agent.config import AppProfile
+from win_gui_agent.config import AppProfile, WinGuiSettings
 from win_gui_agent.crash import decode_exit_code, detect_crashes_in_windows, inspect_crashes, inspect_madexcept
 from win_gui_agent.desktop import IsolatedDesktop, WindowsJobObject, get_current_desktop_name
 from win_gui_agent.diagnostics import PerfTracker, check_uipi_mismatch
@@ -39,8 +39,6 @@ from win_gui_agent.grounding import (
 from win_gui_agent.linter import lint_window_layout
 from win_gui_agent.logging_config import get_logger
 from win_gui_agent.recorder import export_recorded_scenario
-
-_log = get_logger("daemon")
 from win_gui_agent.sandboxes import NoneSandbox, SandboxProvider, create_sandbox, prune_orphans
 from win_gui_agent.semantic import (
     clipboard_get,
@@ -65,6 +63,7 @@ from win_gui_agent.vision import (
     run_windows_ocr,
 )
 from win_gui_agent.win32_backend import (
+    SW_SHOWNOACTIVATE,
     capture_composite_frame,
     capture_placeholder_frame,
     capture_window_image,
@@ -92,6 +91,7 @@ def _safe_name(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]+", "_", text).strip("_")[:32] or "window"
 
 
+_log = get_logger("daemon")
 _WORKER_STOP = object()
 
 
@@ -157,6 +157,7 @@ class GuiSessionController:
         self.root_pid: int | None = None
         self.attached: bool = False
         self.profile: AppProfile = AppProfile()
+        self.no_steal: bool = bool(WinGuiSettings.load().no_steal)
         self._shot_seq = 0
         self.events: list[dict[str, Any]] = []
         self.recorded_steps: list[dict[str, Any]] = []
@@ -336,6 +337,8 @@ class GuiSessionController:
             "mode": "attached" if self.attached else ("launched" if active else "idle"),
             "security_mode": str(self.policy.mode),
             "input_mode": self.profile.input_mode,
+            "no_steal": self.no_steal,
+            "isolated_desktop": self.isolated_desktop is not None,
             "auto_wait_s": self.profile.auto_wait_s,
             "sandbox": self.sandbox.kind if self.sandbox else "none",
             "desktop": self.isolated_desktop.full_name if self.isolated_desktop else get_current_desktop_name(),
@@ -374,6 +377,11 @@ class GuiSessionController:
                 profile.cwd = str(payload["cwd"])
             if payload.get("input_mode"):
                 profile.input_mode = str(payload["input_mode"])
+            settings_now = WinGuiSettings.load()
+            if "no_steal" in payload:
+                profile.no_steal = bool(payload["no_steal"])
+            else:
+                profile.no_steal = bool(settings_now.no_steal if not profile_path else profile.no_steal)
             if payload.get("auto_wait_s") is not None:
                 profile.auto_wait_s = float(payload["auto_wait_s"])
             if isinstance(payload.get("env"), dict):
@@ -424,6 +432,7 @@ class GuiSessionController:
                 default_cwd = str(pathlib.Path(resolved).parent)
 
             self.profile = profile
+            self.no_steal = bool(profile.no_steal)
             self.sandbox = create_sandbox(profile)
             sb_info = self.sandbox.prepare()
 
@@ -436,7 +445,12 @@ class GuiSessionController:
 
             cwd = profile.cwd or self.sandbox.launch_cwd() or default_cwd
             desktop_info: dict[str, Any] | None = None
-            if payload.get("isolated_desktop"):
+            use_isolated = (
+                bool(payload["isolated_desktop"])
+                if "isolated_desktop" in payload
+                else bool(settings_now.isolated_desktop)
+            )
+            if use_isolated:
                 desk = IsolatedDesktop()
                 desktop_info = desk.create()
                 desk.attach_current_thread()
@@ -444,7 +458,13 @@ class GuiSessionController:
                 self.proc = None
                 self.root_pid = desk.launch_process(cmd, cwd=cwd, env=env)
             else:
-                self.proc = subprocess.Popen(cmd, cwd=cwd, env=env)
+                popen_kwargs: dict[str, Any] = {"cwd": cwd, "env": env}
+                if self.no_steal and hasattr(subprocess, "STARTUPINFO"):
+                    si = subprocess.STARTUPINFO()
+                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                    si.wShowWindow = SW_SHOWNOACTIVATE
+                    popen_kwargs["startupinfo"] = si
+                self.proc = subprocess.Popen(cmd, **popen_kwargs)
                 self.root_pid = int(self.proc.pid)
             self.attached = False
             if bool(payload.get("use_job_object", True)):
@@ -466,7 +486,8 @@ class GuiSessionController:
                     "exe_path": exe_str,
                     "args": [*profile.args, *extra_args],
                     "sandbox": profile.sandbox,
-                    "isolated_desktop": bool(payload.get("isolated_desktop", False)),
+                    "isolated_desktop": use_isolated,
+                    "no_steal": self.no_steal,
                     "wait_s": float(payload.get("wait_s", 2.0)),
                 }
             )
@@ -551,10 +572,13 @@ class GuiSessionController:
                 if target_pid is None:
                     raise RuntimeError(f"Nenhuma janela aberta encontrada para cls={cls!r}, title={title!r}.")
 
+            eff_no_steal = bool(payload["no_steal"]) if "no_steal" in payload else bool(WinGuiSettings.load().no_steal)
             self.profile = AppProfile(
                 input_mode=str(payload.get("input_mode", "auto")),
+                no_steal=eff_no_steal,
                 auto_wait_s=float(payload.get("auto_wait_s", 0.0)),
             )
+            self.no_steal = eff_no_steal
             self.sandbox = NoneSandbox()
             self.sandbox.prepare()
             self.proc = None
@@ -762,6 +786,7 @@ class GuiSessionController:
 
         def _do() -> dict[str, Any]:
             mode = str(payload.get("input_mode") or self.profile.input_mode or "auto")
+            no_steal = bool(payload["no_steal"]) if "no_steal" in payload else self.no_steal
             double = bool(payload.get("double", False))
             right = bool(payload.get("right", False))
             middle = bool(payload.get("middle", False))
@@ -793,7 +818,9 @@ class GuiSessionController:
                 waited_s = round(time.time() - t0, 3)
                 vl, vt, _, _ = get_visual_rect(w["hwnd"])
                 sx, sy = vl + m["center_rel"][0], vt + m["center_rel"][1]
-                res = click_at_screen(w["hwnd"], sx, sy, double=double, right=right, middle=middle, input_mode=eff_click_mode)
+                res = click_at_screen(
+                    w["hwnd"], sx, sy, double=double, right=right, middle=middle, input_mode=eff_click_mode, no_steal=no_steal
+                )
                 res["ocr_match"] = m
                 if waited_s > 0.05:
                     res["auto_waited_s"] = waited_s
@@ -819,7 +846,9 @@ class GuiSessionController:
                 waited_s = round(time.time() - t0, 3)
                 vl, vt, _, _ = get_visual_rect(w["hwnd"])
                 sx, sy = vl + m["center_rel"][0], vt + m["center_rel"][1]
-                res = click_at_screen(w["hwnd"], sx, sy, double=double, right=right, middle=middle, input_mode=eff_click_mode)
+                res = click_at_screen(
+                    w["hwnd"], sx, sy, double=double, right=right, middle=middle, input_mode=eff_click_mode, no_steal=no_steal
+                )
                 res["image_match"] = m
                 if waited_s > 0.05:
                     res["auto_waited_s"] = waited_s
@@ -838,7 +867,9 @@ class GuiSessionController:
                 w, waited_s = self._select_target_window_with_wait(payload)
                 vl, vt, _, _ = get_visual_rect(w["hwnd"])
                 sx, sy = vl + int(payload["x"]), vt + int(payload["y"])
-                res = click_at_screen(w["hwnd"], sx, sy, double=double, right=right, middle=middle, input_mode=eff_click_mode)
+                res = click_at_screen(
+                    w["hwnd"], sx, sy, double=double, right=right, middle=middle, input_mode=eff_click_mode, no_steal=no_steal
+                )
                 if waited_s > 0.05:
                     res["auto_waited_s"] = waited_s
                 target_desc = f"({payload['x']},{payload['y']})"
@@ -857,6 +888,7 @@ class GuiSessionController:
                     middle=middle,
                     input_mode=mode,
                     self_heal=bool(payload.get("self_heal", True)),
+                    no_steal=no_steal,
                 )
                 if waited_s > 0:
                     res["auto_waited_s"] = waited_s
@@ -901,6 +933,7 @@ class GuiSessionController:
         def _do() -> dict[str, Any]:
             w = self._select_target_window(payload)
             mode = str(payload.get("input_mode") or self.profile.input_mode or "background")
+            no_steal = bool(payload["no_steal"]) if "no_steal" in payload else self.no_steal
             eff = "foreground" if mode == "foreground" else "background"
             if payload.get("x") is not None and payload.get("y") is not None:
                 vl, vt, _, _ = get_visual_rect(w["hwnd"])
@@ -915,7 +948,8 @@ class GuiSessionController:
                     automation_id=payload.get("automation_id"),
                 )
                 sx, sy = el["center_screen"]
-            res = hover_at_screen(w["hwnd"], sx, sy, input_mode=eff)
+            res = hover_at_screen(w["hwnd"], sx, sy, input_mode=eff, no_steal=no_steal)
+            self.last_click = {"screen_xy": [sx, sy], "ts": time.time()}
             wait_after = float(payload.get("wait_after", 0.3))
             if wait_after > 0:
                 time.sleep(wait_after)
@@ -935,6 +969,7 @@ class GuiSessionController:
         def _do() -> dict[str, Any]:
             w = self._select_target_window(payload)
             mode = str(payload.get("input_mode") or self.profile.input_mode or "background")
+            no_steal = bool(payload["no_steal"]) if "no_steal" in payload else self.no_steal
             eff = "foreground" if mode == "foreground" else "background"
             vl, vt, _, _ = get_visual_rect(w["hwnd"])
 
@@ -962,7 +997,9 @@ class GuiSessionController:
                 duration_s=float(payload.get("duration_s", 0.25)),
                 right=bool(payload.get("right", False)),
                 input_mode=eff,
+                no_steal=no_steal,
             )
+            self.last_click = {"screen_xy": [sx2, sy2], "ts": time.time()}
             wait_after = float(payload.get("wait_after", 0.5))
             if wait_after > 0:
                 time.sleep(wait_after)
@@ -982,6 +1019,7 @@ class GuiSessionController:
         def _do() -> dict[str, Any]:
             w = self._select_target_window(payload)
             mode = str(payload.get("input_mode") or self.profile.input_mode or "background")
+            no_steal = bool(payload["no_steal"]) if "no_steal" in payload else self.no_steal
             eff = "foreground" if mode == "foreground" else "background"
             delta = int(payload.get("delta", -3))
             horizontal = bool(payload.get("horizontal", False))
@@ -994,7 +1032,11 @@ class GuiSessionController:
                 el, _ = resolve_element(elements, ref=payload.get("ref"), name=payload.get("name"))
                 sx, sy = el["center_screen"]
 
-            res = scroll_at_screen(w["hwnd"], delta, screen_x=sx, screen_y=sy, horizontal=horizontal, input_mode=eff)
+            res = scroll_at_screen(
+                w["hwnd"], delta, screen_x=sx, screen_y=sy, horizontal=horizontal, input_mode=eff, no_steal=no_steal
+            )
+            if sx is not None and sy is not None:
+                self.last_click = {"screen_xy": [sx, sy], "ts": time.time()}
             wait_after = float(payload.get("wait_after", 0.4))
             if wait_after > 0:
                 time.sleep(wait_after)
@@ -1029,6 +1071,7 @@ class GuiSessionController:
                 w, waited_s = self._select_target_window_with_wait(payload)
 
             t_type0 = time.perf_counter()
+            no_steal = bool(payload["no_steal"]) if "no_steal" in payload else self.no_steal
             res = type_into_grounded_element(
                 w["hwnd"],
                 text=text,
@@ -1039,6 +1082,7 @@ class GuiSessionController:
                 clear=bool(payload.get("clear", True)),
                 mode=mode,
                 press_enter=bool(payload.get("press_enter", False)),
+                no_steal=no_steal,
             )
             if waited_s > 0:
                 res["auto_waited_s"] = waited_s
@@ -1093,7 +1137,8 @@ class GuiSessionController:
                 if el.get("hwnd"):
                     target = int(el["hwnd"])
             key_name = str(payload.get("key", ""))
-            res = send_key(target, key_name, input_mode=eff)
+            no_steal = bool(payload["no_steal"]) if "no_steal" in payload else self.no_steal
+            res = send_key(target, key_name, input_mode=eff, no_steal=no_steal)
             self.recorded_steps.append({"action": "key", "window_cls": w["cls"], "key": key_name})
             wait_after = float(payload.get("wait_after", 0.5))
             if wait_after > 0:
@@ -1146,6 +1191,7 @@ class GuiSessionController:
         def _do() -> dict[str, Any]:
             w = self._select_target_window(payload)
             act = str(payload.get("window_action") or payload.get("op") or payload.get("action") or "focus")
+            no_steal = bool(payload["no_steal"]) if "no_steal" in payload else self.no_steal
             res = manage_window(
                 w["hwnd"],
                 action=act,
@@ -1153,6 +1199,7 @@ class GuiSessionController:
                 y=payload.get("y"),
                 w=payload.get("w"),
                 h=payload.get("h"),
+                no_steal=no_steal,
             )
             out: dict[str, Any] = {"action": "window", "window": w, "detail": res}
             snap = None
@@ -1750,9 +1797,79 @@ class SessionManager:
         self.max_sessions = max(1, int(max_sessions))
         self.policy: SecurityPolicy = policy or SecurityPolicy()
         self._lock = threading.Lock()
-        self.sessions: dict[str, GuiSessionController] = {
+        self.sessions: dict[str, Any] = {
             "default": GuiSessionController(self.base_out_dir, policy=self.policy)
         }
+
+    def _session_dir(self, key: str) -> pathlib.Path:
+        if key == "default":
+            return self.base_out_dir
+        safe = _safe_name(key)
+        if safe != key:
+            safe = f"{safe}_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:6]}"
+        return self.base_out_dir / f"session_{safe}"
+
+    def attach_remote_session(
+        self,
+        name: str,
+        remote_url: str,
+        *,
+        auth_token: str = "",
+        remote_session: str = "default",
+        sandbox_provider: Any = None,
+    ) -> Any:
+        """Bind a named session to a remote WinGuiAgent HTTP daemon (Windows Sandbox / VM / LAN)."""
+        from win_gui_agent.remote_session import RemoteSessionController
+
+        key = (name or "default").strip() or "default"
+        old = None
+        with self._lock:
+            if key not in self.sessions and len(self.sessions) >= self.max_sessions:
+                raise SessionLimitError(
+                    f"Limite maximo de sessoes simultaneas ({self.max_sessions}) atingido. Encerre uma sessao antes de abrir outra.",
+                    details={"max_sessions": self.max_sessions},
+                )
+            old = self.sessions.get(key)
+            sub = self._session_dir(key)
+            ctrl = RemoteSessionController(
+                remote_url,
+                out_dir=sub,
+                auth_token=auth_token,
+                remote_session=remote_session,
+                sandbox_provider=sandbox_provider,
+            )
+            self.sessions[key] = ctrl
+        if old is not None:
+            try:
+                old.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return ctrl
+
+    def prepare_windows_sandbox_session(self, name: str, payload: dict[str, Any]) -> Any:
+        """Launch a fresh Windows Sandbox (.wsb) with WinGuiAgent daemon and bind a RemoteSessionController."""
+        from win_gui_agent.config import WindowsSandboxConfig
+        from win_gui_agent.sandboxes.windows_sandbox import WindowsSandboxProvider
+
+        cfg = WindowsSandboxConfig(
+            vgpu=str(payload.get("wsb_vgpu") or payload.get("vgpu") or "Default"),
+            networking=str(payload.get("wsb_networking") or "Enable"),
+            memory_mb=int(payload.get("wsb_memory_mb") or payload.get("memory_mb") or 4096),
+            clipboard_redirection=str(payload.get("wsb_clipboard") or "Disable"),
+            port=int(payload.get("wsb_port") or 18765),
+            wait_ready_s=float(payload.get("wsb_wait_ready_s") or payload.get("wait_ready_s") or 90.0),
+            python_host_dir=str(payload.get("wsb_python_dir") or ""),
+            sandbox_app_exe=str(payload.get("sandbox_app_exe") or ""),
+        )
+        provider = WindowsSandboxProvider(cfg, exe_path=str(payload.get("exe_path") or ""))
+        provider.prepare(launch=True, wait_ready=True)
+        return self.attach_remote_session(
+            name,
+            provider.remote_url,
+            auth_token=provider.auth_token,
+            remote_session="default",
+            sandbox_provider=provider,
+        )
 
     def has(self, name: str | None) -> bool:
         key = (name or "default").strip() or "default"
@@ -1771,10 +1888,7 @@ class SessionManager:
                     f"Limite maximo de sessoes simultaneas ({self.max_sessions}) atingido. Encerre uma sessao antes de abrir outra.",
                     details={"max_sessions": self.max_sessions},
                 )
-            safe = _safe_name(key)
-            if safe != key:
-                safe = f"{safe}_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:6]}"
-            sub = self.base_out_dir / f"session_{safe}"
+            sub = self._session_dir(key)
             self.sessions[key] = GuiSessionController(sub, policy=self.policy)
             return self.sessions[key]
 
@@ -1834,9 +1948,10 @@ class SessionManager:
         self.policy.check_action("prune", payload)
         with self._lock:
             active_dirs = {
-                str(c.sandbox.tmp_dir)
+                str(sb.tmp_dir)
                 for c in self.sessions.values()
-                if c.sandbox and c.sandbox.tmp_dir
+                for sb in (getattr(c, "sandbox", None) or getattr(c, "sandbox_provider", None),)
+                if sb is not None and getattr(sb, "tmp_dir", None)
             }
         return prune_orphans(
             roots=payload.get("roots"),
@@ -1853,7 +1968,7 @@ class SessionManager:
                 self.sessions.clear()
         for c in ctrls:
             try:
-                if close_workers:
+                if close_workers or not hasattr(c, "_cleanup_sync"):
                     c.close()
                 else:
                     c._cleanup_sync()

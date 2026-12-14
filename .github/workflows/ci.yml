@@ -75,6 +75,7 @@ jobs:
             tests/test_recorder.py `
             tests/test_semantic_controls.py `
             tests/test_capture_cascade.py `
+            tests/test_virtual_and_sandbox.py `
             tests/test_doctor.py `
             tests/test_docs_and_examples.py `
             tests/test_sandboxes.py `

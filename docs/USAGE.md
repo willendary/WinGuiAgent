@@ -271,7 +271,38 @@ Para suites em `unittest`, herde de `win_gui_agent.pytest_plugin.GuiTestCase` (q
 
 ---
 
-## 5. Matriz de Compatibilidade e Recomendações por Tecnologia
+## 5. Execução Virtual Sem Roubo de Mouse/Foco + Acompanhamento Ao Vivo
+
+### Modo 1 — Desktop Isolado + Live Stream MJPEG / Picture-in-Picture (instantâneo, sem VM)
+- **`no_steal=True` (padrão):** impede que ações de automação chamem `SetForegroundWindow`, `SendInput` ou `AttachThreadInput + SetFocus` no seu desktop principal (`WinSta0\Default`) e inicia processos com `SW_SHOWNOACTIVATE`.
+- **`isolated_desktop=True` (`--isolated-desktop`):** abre o `.exe` dentro de um desktop Win32 oculto (`CreateDesktopW`), fora da sua tela e da barra de tarefas.
+- **Assistir ao vivo sem perder o foco:**
+  - **Via MCP:** `gui_start(exe_path=..., isolated_desktop=True, live_preview=True, open_preview="pip")` sobe automaticamente o Live Viewer local embarcado no MCP, retorna `live_viewer.url` / `live_viewer.stream_url` (também acessível via resource `wga://viewer`) e abre a janela flutuante **Picture-in-Picture** (`WS_EX_NOACTIVATE`) no canto da tela com toggle **SoM** e botão **Controlar**.
+  - **Via CLI:**
+    ```powershell
+    win-gui-agent serve --port 18765 --out-dir .\runs\virtual
+    win-gui-agent start --exe "C:\App\MeuApp.exe" --isolated-desktop
+    wga preview --port 18765 --fps 5          # Janela flutuante PiP (nao rouba foco)
+    wga preview --port 18765 --browser        # Abre /viewer com Stream MJPEG no navegador
+    ```
+  - **Padrão via ambiente (`win-gui-agent.toml` ou env):** `WINGUI_ISOLATED_DESKTOP=1`, `WINGUI_NO_STEAL=1`, `WINGUI_LIVE_PREVIEW=1`, `WINGUI_LIVE_PREVIEW_OPEN=pip`.
+
+### Modo 2 — Windows Sandbox (`.wsb`) + Remote Daemon Bridge (isolamento 100% de kernel)
+Para aplicativos que exigem `SendInput` físico, menus customizados complexos, Electron/GPU ou isolamento total de registro/clipboard/arquivos (Windows 10/11 Pro/Enterprise):
+- Verifique disponibilidade: `wga doctor` (check `windows_sandbox`; para habilitar como Admin: `Enable-WindowsOptionalFeature -FeatureName Containers-DisposableClientVM -All -Online`).
+- **Via MCP:** `gui_start(exe_path="C:\\App\\MeuApp.exe", sandbox="windows_sandbox", open_preview="pip")` — gera `.wsb` com token Bearer efêmero, mapeia o app (somente leitura), sobe o daemon WinGuiAgent dentro do Windows Sandbox, faz proxy transparente de todas as tools `gui_*` e transmite o vídeo ao vivo no seu host!
+- **Via CLI (Windows Sandbox ou VM remota):**
+  ```powershell
+  wga sandbox-launch --exe "C:\App\MeuApp.exe" --open-preview pip
+  # Ou gerar apenas o .wsb sem abrir (dry-run):
+  wga sandbox-launch --exe "C:\App\MeuApp.exe" --dry-run
+  # Controlar qualquer daemon remoto (Windows Sandbox / Hyper-V / LAN):
+  wga inspect --url http://172.25.10.2:18765 --auth-token "<TOKEN>"
+  ```
+
+---
+
+## 6. Matriz de Compatibilidade e Recomendações por Tecnologia
 
 | Tecnologia | `input_mode` recomendado | Captura recomendada | Dicas |
 | :--- | :--- | :--- | :--- |

@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import pathlib
 import sys
+import threading
 import time
 from typing import Any
 
@@ -17,9 +19,12 @@ from win_gui_agent.compare_builds import compare_builds
 from win_gui_agent.config import WinGuiSettings
 from win_gui_agent.daemon import SessionManager
 from win_gui_agent.errors import InvalidArgumentError, serialize_error
+from win_gui_agent.http_server import create_http_server
+from win_gui_agent.live_pip import build_viewer_urls, open_live_preview
 from win_gui_agent.logging_config import get_logger, log_context
 from win_gui_agent.security import SecurityPolicy
 from win_gui_agent.vision import resize_for_ai_tokens
+from win_gui_agent.win32_backend import terminate_process_tree
 
 _log = get_logger("mcp_server")
 
@@ -30,7 +35,7 @@ _SESS_PROP = {"type": "string", "default": "default", "description": "Optional n
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "gui_start",
-        "description": "Launch any Windows executable (sandboxes: none/tempdir/sqlite/config_backup/firebird_sky, isolated desktop, auto-wait, video GIF).",
+        "description": "Launch any Windows executable (sandboxes: none/tempdir/sqlite/config_backup/firebird_sky/windows_sandbox, isolated desktop, no_steal, auto live-viewer/PiP, remote daemon URL, auto-wait, video GIF).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -38,12 +43,24 @@ TOOLS: list[dict[str, Any]] = [
                 "exe_path": {"type": "string"},
                 "args": {"type": "array", "items": {"type": "string"}},
                 "cwd": {"type": "string"},
-                "sandbox": {"type": "string", "enum": ["none", "tempdir", "sqlite", "config_backup", "firebird_sky"]},
+                "sandbox": {
+                    "type": "string",
+                    "enum": ["none", "tempdir", "sqlite", "config_backup", "firebird_sky", "windows_sandbox"],
+                },
                 "sqlite_db": {"type": "string"},
                 "config_files": {"type": "array", "items": {"type": "string"}},
                 "config_reg_keys": {"type": "array", "items": {"type": "string"}},
                 "source_fdb": {"type": "string"},
                 "isolated_desktop": {"type": "boolean", "default": False},
+                "no_steal": {"type": "boolean", "default": True},
+                "live_preview": {"type": "boolean"},
+                "open_preview": {"type": "string", "enum": ["none", "pip", "browser"]},
+                "live_fps": {"type": "number", "default": 4.0},
+                "remote_url": {"type": "string"},
+                "auth_token": {"type": "string"},
+                "wsb_memory_mb": {"type": "integer", "default": 4096},
+                "wsb_vgpu": {"type": "string", "enum": ["Default", "Enable", "Disable"]},
+                "wsb_wait_ready_s": {"type": "number", "default": 90.0},
                 "record_video": {"type": "boolean", "default": False},
                 "auto_wait_s": {"type": "number", "default": 0.0},
                 "input_mode": {"type": "string", "enum": ["auto", "background", "uia", "foreground"]},
@@ -59,7 +76,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "gui_attach",
-        "description": "Attach to an already-running Windows app by PID, process_name, window_title, or window_cls (safe detach on stop; checks UIPI/UAC).",
+        "description": "Attach to an already-running Windows app (local or remote daemon URL) by PID, process_name, window_title, or window_cls (safe detach on stop; checks UIPI/UAC).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -69,6 +86,12 @@ TOOLS: list[dict[str, Any]] = [
                 "window_cls": {"type": "string"},
                 "window_title": {"type": "string"},
                 "input_mode": {"type": "string", "enum": ["auto", "background", "uia", "foreground"]},
+                "no_steal": {"type": "boolean", "default": True},
+                "live_preview": {"type": "boolean"},
+                "open_preview": {"type": "string", "enum": ["none", "pip", "browser"]},
+                "live_fps": {"type": "number", "default": 4.0},
+                "remote_url": {"type": "string"},
+                "auth_token": {"type": "string"},
                 "auto_wait_s": {"type": "number", "default": 0.0},
                 "include_image": {"type": "boolean", "default": True},
                 "max_image_width": {"type": "integer", "default": 1280},
@@ -758,6 +781,7 @@ class McpServer:
             allowed_executables=settings.allowed_executables,
             redact_passwords_in_images=settings.redact_passwords_in_images,
         )
+        self.settings = settings
         self.policy = eff_policy
         self.max_image_bytes = max(32_000, int(max_image_bytes))
         self.manager = SessionManager(
@@ -766,6 +790,56 @@ class McpServer:
             policy=eff_policy,
         )
         self.controller = self.manager.get("default")  # backward-compatible attribute
+        self._viewer_lock = threading.Lock()
+        self._viewer_server: Any = None
+        self._viewer_thread: threading.Thread | None = None
+        self._viewer_base_url: str = ""
+        self._pip_pids: set[int] = set()
+
+    def ensure_live_viewer(self, session: str = "default", *, fps: float = 4.0, open_mode: str = "none") -> dict[str, Any]:
+        """Lazily start a localhost-only embedded HTTP Live Viewer + MJPEG stream bound to this MCP server."""
+        with self._viewer_lock:
+            if self._viewer_server is None:
+                srv = create_http_server(
+                    self.manager,
+                    host="127.0.0.1",
+                    port=0,
+                    auth_token=self.settings.auth_token or None,
+                )
+                actual_port = int(srv.server_address[1])
+                t = threading.Thread(target=srv.serve_forever, daemon=True, name="wga-mcp-viewer")
+                t.start()
+                self._viewer_server = srv
+                self._viewer_thread = t
+                self._viewer_base_url = f"http://127.0.0.1:{actual_port}"
+            base = self._viewer_base_url
+            tok = getattr(self._viewer_server, "auth_token", "") or ""
+        info = open_live_preview(open_mode, base, session=session, token=tok, fps=fps)
+        if info.get("pip_pid"):
+            self._pip_pids.add(int(info["pip_pid"]))
+        return info
+
+    def _stop_live_viewer(self) -> None:
+        with self._viewer_lock:
+            srv = self._viewer_server
+            t = self._viewer_thread
+            self._viewer_server = None
+            self._viewer_thread = None
+            self._viewer_base_url = ""
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+        if self._pip_pids:
+            try:
+                terminate_process_tree(list(self._pip_pids))
+            except Exception:  # noqa: BLE001
+                pass
+            self._pip_pids.clear()
 
     def _extract_preview_image(self, res: dict[str, Any]) -> pathlib.Path | None:
         for key in ("lint_png", "diff_png", "annotated_screenshot", "screenshot"):
@@ -830,6 +904,12 @@ class McpServer:
                 "description": "Politica de seguranca ativa (modo, guardrails destrutivos e redacao).",
                 "mimeType": "application/json",
             },
+            {
+                "uri": "wga://viewer",
+                "name": "Live Visual Monitor & PiP Stream",
+                "description": "URLs do Monitor Ao Vivo (Web, PiP compacto e MJPEG stream) embarcado no MCP.",
+                "mimeType": "application/json",
+            },
         ]
         for sname in list(self.manager.list_sessions().get("sessions", {}).keys()):
             resources.extend(
@@ -867,6 +947,19 @@ class McpServer:
                 "redact_passwords_in_images": self.policy.redact_passwords_in_images,
                 "allowed_executables": list(self.policy.allowed_executables),
             }
+        elif u == "wga://viewer":
+            if self._viewer_base_url:
+                tok = getattr(self._viewer_server, "auth_token", "") or ""
+                data = {
+                    "running": True,
+                    "pip_pids": sorted(self._pip_pids),
+                    **build_viewer_urls(self._viewer_base_url, session="default", token=tok, fps=self.settings.live_fps),
+                }
+            else:
+                data = {
+                    "running": False,
+                    "hint": "Inicie uma sessao com live_preview=true ou isolated_desktop=true para ativar o Live Viewer.",
+                }
         elif u.startswith("wga://session/"):
             rest = u[len("wga://session/") :]
             parts = rest.split("/", 1)
@@ -972,7 +1065,24 @@ class McpServer:
                 )
             else:
                 allow_create = name in ("gui_start", "gui_attach")
-                ctrl = self.manager.get(sess_name, create=allow_create)
+                live_preview_arg = args.pop("live_preview", None)
+                open_preview_arg = args.pop("open_preview", None)
+                live_fps_arg = float(args.pop("live_fps", self.settings.live_fps))
+
+                if name in ("gui_start", "gui_attach") and args.get("remote_url"):
+                    ctrl = self.manager.attach_remote_session(
+                        sess_name,
+                        str(args.pop("remote_url")),
+                        auth_token=str(args.pop("auth_token", "") or os.environ.get("WINGUI_AUTH_TOKEN", "")),
+                    )
+                elif name == "gui_start" and str(args.get("sandbox") or "").strip().lower() in (
+                    "windows_sandbox",
+                    "wsb",
+                ):
+                    ctrl = self.manager.prepare_windows_sandbox_session(sess_name, args)
+                else:
+                    ctrl = self.manager.get(sess_name, create=allow_create)
+
                 handlers = {
                     "gui_start": ctrl.start,
                     "gui_attach": ctrl.attach,
@@ -1016,6 +1126,25 @@ class McpServer:
                         if lean:
                             args.setdefault("compact_only", True)
                     res = handlers[name](args)
+                    if name in ("gui_start", "gui_attach"):
+                        is_virtual = bool(
+                            args.get("isolated_desktop")
+                            or res.get("isolated_desktop")
+                            or res.get("remote_url")
+                            or res.get("windows_sandbox")
+                        )
+                        want_preview = (
+                            bool(live_preview_arg)
+                            if live_preview_arg is not None
+                            else bool(self.settings.live_preview or is_virtual or (open_preview_arg and open_preview_arg != "none"))
+                        )
+                        if want_preview:
+                            eff_open = str(open_preview_arg or self.settings.live_preview_open or "none")
+                            res["live_viewer"] = self.ensure_live_viewer(
+                                session=sess_name,
+                                fps=live_fps_arg,
+                                open_mode=eff_open,
+                            )
                     if lean and name in ("gui_start", "gui_attach", "gui_click", "gui_type", "gui_key", "gui_window", "gui_menu"):
                         res = self._strip_verbose_elements(res)
                 else:
@@ -1111,6 +1240,7 @@ class McpServer:
             }
 
     def shutdown(self) -> None:
+        self._stop_live_viewer()
         self.manager.cleanup_all(close_workers=True)
 
 

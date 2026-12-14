@@ -10,6 +10,7 @@ import pathlib
 import secrets
 import signal
 import threading
+import time
 from typing import Any, Callable, TYPE_CHECKING
 import urllib.parse
 
@@ -83,6 +84,8 @@ def create_http_server(
 
     extra_origins = {o.strip().rstrip("/").lower() for o in (allowed_origins or set()) if o.strip()}
     body_limit = max(1024, int(max_body_bytes))
+    stop_streams_evt = threading.Event()
+    bound_port_box = [int(port)]
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -93,7 +96,21 @@ def create_http_server(
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
 
+        def _drain_small_body(self) -> None:
+            """Drain small unread POST bodies before closing on early 4xx errors to avoid Windows TCP RST."""
+            if getattr(self, "_body_consumed", False):
+                return
+            try:
+                cl = int((self.headers.get("Content-Length") or "0").strip() or "0")
+                if 0 < cl <= 65536:
+                    self.rfile.read(cl)
+                    self._body_consumed = True
+            except Exception:  # noqa: BLE001
+                pass
+
         def _send_json(self, status: int, body: dict[str, Any]) -> None:
+            if status >= 400:
+                self._drain_small_body()
             raw = json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -123,7 +140,7 @@ def create_http_server(
                         )
             origin_hdr = self.headers.get("Origin", "")
             if is_mutation and origin_hdr:
-                if not _is_origin_allowed(origin_hdr, port, extra_origins):
+                if not _is_origin_allowed(origin_hdr, bound_port_box[0], extra_origins):
                     raise PolicyDeniedError(
                         f"Origin externo bloqueado (protecao CSRF): {origin_hdr!r}",
                         details={"origin": origin_hdr},
@@ -170,6 +187,7 @@ def create_http_server(
                         hint="Envie o cabecalho 'Content-Type: application/json' para protecao anti-CSRF.",
                     )
                 raw = self.rfile.read(length)
+                self._body_consumed = True
                 try:
                     data = raw.decode("utf-8")
                     parsed = json.loads(data) if data.strip() else {}
@@ -203,11 +221,11 @@ def create_http_server(
                 qs = urllib.parse.parse_qs(parsed.query)
                 self._check_host_and_origin(is_mutation=False)
 
-                if path_only in ("/", "/index.html"):
+                if path_only in ("/", "/index.html", "/viewer"):
                     self._send_bytes(200, "text/html; charset=utf-8", LIVE_HTML.encode("utf-8"))
                     return
 
-                allow_qs_tok = path_only == "/live.jpg" or path_only.startswith(("/shots/", "/video/"))
+                allow_qs_tok = path_only in ("/live.jpg", "/stream.mjpeg") or path_only.startswith(("/shots/", "/video/"))
                 self._check_auth(qs, allow_query_token=allow_qs_tok)
 
                 sess_name = qs.get("session", ["default"])[0]
@@ -238,6 +256,53 @@ def create_http_server(
                             max_w = 1080
                         som = qs.get("som", ["0"])[0] in ("1", "true", "yes")
                         self._send_bytes(200, "image/jpeg", controller.live_frame(max_w=max_w, som=som))
+                        return
+                    if path_only == "/stream.mjpeg":
+                        try:
+                            max_w = int(qs.get("max_w", ["1080"])[0])
+                        except ValueError:
+                            max_w = 1080
+                        try:
+                            fps = max(0.5, min(15.0, float(qs.get("fps", ["4"])[0])))
+                        except ValueError:
+                            fps = 4.0
+                        try:
+                            max_frames = int(qs.get("max_frames", ["0"])[0])
+                        except ValueError:
+                            max_frames = 0
+                        som = qs.get("som", ["0"])[0] in ("1", "true", "yes")
+                        interval = 1.0 / fps
+                        boundary = "wgaframe"
+                        self.send_response(200)
+                        self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary}")
+                        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                        self.send_header("Pragma", "no-cache")
+                        self._send_security_headers()
+                        self.end_headers()
+                        sent = 0
+                        while not stop_streams_evt.is_set():
+                            t0 = time.monotonic()
+                            try:
+                                jpg = controller.live_frame(max_w=max_w, som=som)
+                                header = (
+                                    f"--{boundary}\r\n"
+                                    f"Content-Type: image/jpeg\r\n"
+                                    f"Content-Length: {len(jpg)}\r\n\r\n"
+                                ).encode("ascii")
+                                self.wfile.write(header)
+                                self.wfile.write(jpg)
+                                self.wfile.write(b"\r\n")
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                                break
+                            except Exception:  # noqa: BLE001
+                                break
+                            sent += 1
+                            if max_frames > 0 and sent >= max_frames:
+                                break
+                            rem = interval - (time.monotonic() - t0)
+                            if rem > 0 and stop_streams_evt.wait(rem):
+                                break
                         return
                     if path_only.startswith("/shots/"):
                         raw_sub = urllib.parse.unquote(path_only[len("/shots/") :])
@@ -327,9 +392,22 @@ def create_http_server(
                         self._send_json(200, res)
                         return
 
-                    # Only /start and /attach may allocate new named sessions
+                    # Only /start and /attach may allocate new named sessions (or bind remote/Windows Sandbox)
                     allow_create = self.path in ("/start", "/attach")
-                    controller = manager.get(sess_name, create=allow_create)
+                    if self.path in ("/start", "/attach") and payload.get("remote_url"):
+                        controller = manager.attach_remote_session(
+                            sess_name,
+                            str(payload["remote_url"]),
+                            auth_token=str(payload.get("auth_token") or ""),
+                            remote_session=str(payload.get("remote_session") or "default"),
+                        )
+                    elif self.path == "/start" and str(payload.get("sandbox") or "").strip().lower() in (
+                        "windows_sandbox",
+                        "wsb",
+                    ):
+                        controller = manager.prepare_windows_sandbox_session(sess_name, payload)
+                    else:
+                        controller = manager.get(sess_name, create=allow_create)
                     self._enforce_write_paths(self.path, payload, controller.out_dir)
 
                     routes: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
@@ -388,7 +466,16 @@ def create_http_server(
                 self._send_json(status, err_body)
 
     server = _ReuseThreadingHTTPServer((eff_host, port), Handler)
+    bound_port_box[0] = int(server.server_address[1])
     server.auth_token = eff_token
+    server.stop_streams = stop_streams_evt.set  # type: ignore[attr-defined]
+    orig_shutdown = server.shutdown
+
+    def _shutdown_with_streams() -> None:
+        stop_streams_evt.set()
+        orig_shutdown()
+
+    server.shutdown = _shutdown_with_streams  # type: ignore[method-assign]
     return server
 
 

@@ -71,6 +71,24 @@ class ConfigBackupConfig:
 
 
 @dataclass
+class WindowsSandboxConfig:
+    """Configuration for Windows Sandbox (.wsb) full-isolation execution with remote WinGuiAgent daemon."""
+
+    vgpu: str = "Default"  # "Default" | "Enable" | "Disable"
+    networking: str = "Enable"  # "Enable" | "Disable"
+    memory_mb: int = 4096
+    clipboard_redirection: str = "Disable"  # "Default" | "Disable"
+    audio_input: str = "Disable"  # "Default" | "Disable"
+    printer_redirection: str = "Disable"  # "Default" | "Disable"
+    mapped_folders: list[dict[str, Any]] = field(default_factory=list)
+    port: int = 18765
+    wait_ready_s: float = 90.0
+    python_host_dir: str = ""
+    temp_root: str = ""
+    sandbox_app_exe: str = ""  # Optional override path inside Sandbox when mapped
+
+
+@dataclass
 class AppProfile:
     """Generic profile describing how to launch and test any Windows executable."""
 
@@ -79,14 +97,16 @@ class AppProfile:
     args: list[str] = field(default_factory=list)
     cwd: str | None = None
     env: dict[str, str] = field(default_factory=dict)
-    sandbox: str = "none"  # "none" | "tempdir" | "sqlite" | "config_backup" | "firebird_sky"
+    sandbox: str = "none"  # "none" | "tempdir" | "sqlite" | "config_backup" | "firebird_sky" | "windows_sandbox"
     input_mode: str = "auto"  # "auto" | "background" | "uia" | "foreground"
+    no_steal: bool = True
     auto_wait_s: float = 0.0
     ignore_window_classes: list[str] = field(default_factory=lambda: ["TfmSplash", "prgrAlertWndClass"])
     firebird_sky: FirebirdSkyConfig = field(default_factory=FirebirdSkyConfig)
     tempdir: TempDirConfig = field(default_factory=TempDirConfig)
     sqlite: SqliteSandboxConfig = field(default_factory=SqliteSandboxConfig)
     config_backup: ConfigBackupConfig = field(default_factory=ConfigBackupConfig)
+    windows_sandbox: WindowsSandboxConfig = field(default_factory=WindowsSandboxConfig)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AppProfile":
@@ -150,6 +170,27 @@ class AppProfile:
             temp_root=str(cb_raw.get("temp_root", "")),
         )
 
+        wsb_sec = data.get("windows_sandbox")
+        wsb_raw: dict[str, Any] = wsb_sec if isinstance(wsb_sec, dict) else {}
+        wsb_folders_raw = wsb_raw.get("mapped_folders")
+        wsb_folders: list[dict[str, Any]] = [
+            dict(item) for item in wsb_folders_raw if isinstance(item, dict)
+        ] if isinstance(wsb_folders_raw, list) else []
+        wsb_cfg = WindowsSandboxConfig(
+            vgpu=str(wsb_raw.get("vgpu", "Default")),
+            networking=str(wsb_raw.get("networking", "Enable")),
+            memory_mb=int(wsb_raw.get("memory_mb", 4096)),
+            clipboard_redirection=str(wsb_raw.get("clipboard_redirection", "Disable")),
+            audio_input=str(wsb_raw.get("audio_input", "Disable")),
+            printer_redirection=str(wsb_raw.get("printer_redirection", "Disable")),
+            mapped_folders=wsb_folders,
+            port=int(wsb_raw.get("port", 18765)),
+            wait_ready_s=float(wsb_raw.get("wait_ready_s", 90.0)),
+            python_host_dir=str(wsb_raw.get("python_host_dir", "")),
+            temp_root=str(wsb_raw.get("temp_root", "")),
+            sandbox_app_exe=str(wsb_raw.get("sandbox_app_exe", "")),
+        )
+
         return cls(
             name=str(data.get("name", "generic")),
             exe_path=str(data.get("exe_path", "")),
@@ -158,6 +199,7 @@ class AppProfile:
             env={str(k): str(v) for k, v in (data.get("env") or {}).items()},
             sandbox=sandbox_kind,
             input_mode=str(data.get("input_mode", "auto")),
+            no_steal=bool(data.get("no_steal", True)),
             auto_wait_s=float(data.get("auto_wait_s", 0.0)),
             ignore_window_classes=[
                 str(c) for c in data.get("ignore_window_classes", ["TfmSplash", "prgrAlertWndClass"])
@@ -166,6 +208,7 @@ class AppProfile:
             tempdir=td_cfg,
             sqlite=sq_cfg,
             config_backup=cb_cfg,
+            windows_sandbox=wsb_cfg,
         )
 
     @classmethod
@@ -198,6 +241,12 @@ class WinGuiSettings:
     log_level: str = "INFO"
     log_json: bool = True
     redact_passwords_in_images: bool = False
+    no_steal: bool = True
+    isolated_desktop: bool = False
+    live_preview: bool = False
+    live_preview_open: str = "none"  # "none" | "pip" | "browser"
+    live_fps: float = 4.0
+    daemon_url: str = ""
     allowed_write_roots: list[str] = field(default_factory=list)
     allowed_executables: list[str] = field(default_factory=list)
     config_source: str = "defaults"
@@ -253,6 +302,12 @@ class WinGuiSettings:
             "log_level",
             "log_json",
             "redact_passwords_in_images",
+            "no_steal",
+            "isolated_desktop",
+            "live_preview",
+            "live_preview_open",
+            "live_fps",
+            "daemon_url",
             "allowed_write_roots",
             "allowed_executables",
         ):
@@ -289,6 +344,18 @@ class WinGuiSettings:
             s.redact_passwords_in_images = _parse_bool_env(
                 env_map.get("WINGUI_REDACT_PASSWORDS"), s.redact_passwords_in_images
             )
+        if "WINGUI_NO_STEAL" in env_map:
+            s.no_steal = _parse_bool_env(env_map.get("WINGUI_NO_STEAL"), s.no_steal)
+        if "WINGUI_ISOLATED_DESKTOP" in env_map:
+            s.isolated_desktop = _parse_bool_env(env_map.get("WINGUI_ISOLATED_DESKTOP"), s.isolated_desktop)
+        if "WINGUI_LIVE_PREVIEW" in env_map:
+            s.live_preview = _parse_bool_env(env_map.get("WINGUI_LIVE_PREVIEW"), s.live_preview)
+        if env_map.get("WINGUI_LIVE_PREVIEW_OPEN"):
+            s.live_preview_open = env_map["WINGUI_LIVE_PREVIEW_OPEN"].strip().lower()
+        if env_map.get("WINGUI_LIVE_FPS"):
+            s.live_fps = float(env_map["WINGUI_LIVE_FPS"])
+        if env_map.get("WINGUI_DAEMON_URL"):
+            s.daemon_url = env_map["WINGUI_DAEMON_URL"].strip().rstrip("/")
         if env_map.get("WINGUI_ALLOWED_WRITE_ROOTS"):
             s.allowed_write_roots = [
                 x.strip() for x in env_map["WINGUI_ALLOWED_WRITE_ROOTS"].split(os.pathsep) if x.strip()

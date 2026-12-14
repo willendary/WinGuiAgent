@@ -9,7 +9,7 @@ from typing import Any
 
 import uiautomation as auto
 
-from win_gui_agent.errors import ElementNotFoundError, InvalidArgumentError
+from win_gui_agent.errors import ElementNotFoundError, InvalidArgumentError, PolicyDeniedError
 
 
 def manage_window(
@@ -19,6 +19,7 @@ def manage_window(
     y: int | None = None,
     w: int | None = None,
     h: int | None = None,
+    no_steal: bool = False,
 ) -> dict[str, Any]:
     from win_gui_agent import win32_backend as wb
 
@@ -30,11 +31,16 @@ def manage_window(
     elif act == "minimize":
         wb.u32.ShowWindow(hwnd, wb.SW_SHOWMINIMIZED)
     elif act == "restore":
-        wb.u32.ShowWindow(hwnd, wb.SW_RESTORE)
+        wb.u32.ShowWindow(hwnd, wb.SW_SHOWNOACTIVATE if (no_steal and not wb.is_on_isolated_desktop()) else wb.SW_RESTORE)
     elif act == "focus":
+        if no_steal and not wb.is_on_isolated_desktop():
+            raise PolicyDeniedError(
+                "Acao window(action='focus') bloqueada por no_steal=True no desktop principal.",
+                hint="Use isolated_desktop=True, sandbox='windows_sandbox', ou passe no_steal=False explicitamente.",
+            )
         wb.u32.ShowWindow(hwnd, wb.SW_RESTORE)
         wb.u32.SetForegroundWindow(hwnd)
-        wb.focus_window_control(hwnd)
+        wb.focus_window_control(hwnd, no_steal=False)
     elif act == "close":
         wb.u32.PostMessageW(hwnd, wb.WM_CLOSE, 0, 0)
     elif act in ("move", "resize", "bounds"):
@@ -42,7 +48,7 @@ def manage_window(
         ny = t if y is None else int(y)
         nw = cur_w if w is None else max(100, int(w))
         nh = cur_h if h is None else max(80, int(h))
-        wb.u32.ShowWindow(hwnd, wb.SW_SHOWNORMAL)
+        wb.u32.ShowWindow(hwnd, wb.SW_SHOWNOACTIVATE if (no_steal and not wb.is_on_isolated_desktop()) else wb.SW_SHOWNORMAL)
         wb.u32.MoveWindow(hwnd, nx, ny, nw, nh, True)
     else:
         raise InvalidArgumentError(

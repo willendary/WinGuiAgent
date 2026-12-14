@@ -36,6 +36,9 @@ LIVE_HTML = """<!doctype html>
   button.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
   button.warn { background: #92400e; border-color: #f59e0b; color: #fef3c7; }
   main { flex: 1; display: grid; grid-template-columns: 1fr 310px; min-height: 0; }
+  body.compact main { grid-template-columns: 1fr; }
+  body.compact aside { display: none; }
+  body.compact header { padding: 4px 8px; gap: 5px; }
   @media (max-width: 780px) { main { grid-template-columns: 1fr; grid-template-rows: 1fr 190px; } }
   .stage { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 8px; overflow: hidden; background: #020617; position: relative; gap: 6px; }
   .stage img { max-width: 100%; max-height: calc(100% - 34px); object-fit: contain; border-radius: 6px; border: 1px solid var(--border); background: #0f172a; cursor: crosshair; }
@@ -59,11 +62,14 @@ LIVE_HTML = """<!doctype html>
   <strong>WinGuiAgent</strong>
   <select id="sessSel" title="Sessao ativa"><option value="default">default</option></select>
   <span id="badge" class="badge b-wait">CONECTANDO</span>
+  <span id="virtualPill" class="pill" title="Modo de execucao e isolamento">VIRTUAL: -</span>
   <span id="perfPill" class="pill" title="RAM / GDI / USER handles">RAM: -</span>
   <span id="coords" class="pill">x: -, y: -</span>
   <span class="spacer"></span>
-  <button id="btnRemote" title="Permite clicar direto na tela ao vivo (inclusive em Desktop Isolado)">Controle Remoto</button>
+  <button id="btnRemote" title="Permite clicar direto na tela ao vivo (inclusive em Desktop Isolado ou Sandbox)">Controle Remoto</button>
   <button id="btnSom">Caixas SoM</button>
+  <button id="btnStream" class="active" title="Alterna entre MJPEG continuo (baixa latencia) e polling de snapshots">Stream MJPEG</button>
+  <button id="btnCompact" title="Alterna layout compacto estilo Picture-in-Picture">PiP</button>
   <button id="btnLive" class="active">Ao Vivo</button>
   <button id="btnPause">Pausar</button>
 </header>
@@ -84,14 +90,19 @@ LIVE_HTML = """<!doctype html>
   </aside>
 </main>
 <script>
+const urlParams = new URLSearchParams(window.location.search);
 let paused = false;
 let liveMode = true;
-let showSom = false;
-let remoteControl = false;
-let currentSession = 'default';
+let streamMode = urlParams.get('stream') !== '0';
+let showSom = urlParams.get('som') === '1';
+let remoteControl = urlParams.get('remote') === '1';
+let compactMode = urlParams.get('compact') === '1';
+let streamFps = Math.max(1, Math.min(12, Number(urlParams.get('fps') || '4') || 4));
+let currentSession = urlParams.get('session') || 'default';
 
 const img = document.getElementById('screen');
 const badge = document.getElementById('badge');
+const virtualPill = document.getElementById('virtualPill');
 const perfPill = document.getElementById('perfPill');
 const coords = document.getElementById('coords');
 const logEl = document.getElementById('log');
@@ -99,28 +110,56 @@ const evCount = document.getElementById('evCount');
 const assertSummary = document.getElementById('assertSummary');
 const sessSel = document.getElementById('sessSel');
 const btnSom = document.getElementById('btnSom');
+const btnStream = document.getElementById('btnStream');
+const btnCompact = document.getElementById('btnCompact');
 const btnLive = document.getElementById('btnLive');
 const btnPause = document.getElementById('btnPause');
 const btnRemote = document.getElementById('btnRemote');
 const remoteBar = document.getElementById('remoteBar');
 const remoteText = document.getElementById('remoteText');
 
+if (compactMode) document.body.classList.add('compact');
+btnCompact.classList.toggle('active', compactMode);
+btnStream.classList.toggle('active', streamMode);
+btnSom.classList.toggle('active', showSom);
+btnRemote.classList.toggle('warn', remoteControl);
+remoteBar.classList.toggle('show', remoteControl);
+
+function updateStreamSrc() {
+  if (!liveMode || paused) return;
+  if (streamMode) {
+    img.src = withTokenQs(`/stream.mjpeg?max_w=1080&fps=${streamFps}&som=${showSom ? 1 : 0}&session=${encodeURIComponent(currentSession)}&t=${Date.now()}`);
+  } else {
+    refreshFrame();
+  }
+}
+
 sessSel.onchange = () => {
   currentSession = sessSel.value || 'default';
   liveMode = true;
-  refreshFrame();
+  btnLive.classList.add('active');
+  updateStreamSrc();
   refreshEvents();
 };
-btnSom.onclick = () => { showSom = !showSom; btnSom.classList.toggle('active', showSom); refreshFrame(); };
-btnPause.onclick = () => { paused = !paused; btnPause.textContent = paused ? 'Retomar' : 'Pausar'; btnPause.classList.toggle('active', paused); };
-btnLive.onclick = () => { liveMode = true; btnLive.classList.add('active'); refreshFrame(); };
+btnSom.onclick = () => { showSom = !showSom; btnSom.classList.toggle('active', showSom); updateStreamSrc(); };
+btnStream.onclick = () => { streamMode = !streamMode; btnStream.classList.toggle('active', streamMode); updateStreamSrc(); };
+btnCompact.onclick = () => { compactMode = !compactMode; document.body.classList.toggle('compact', compactMode); btnCompact.classList.toggle('active', compactMode); };
+btnPause.onclick = () => {
+  paused = !paused;
+  btnPause.textContent = paused ? 'Retomar' : 'Pausar';
+  btnPause.classList.toggle('active', paused);
+  if (!paused && liveMode) updateStreamSrc();
+};
+btnLive.onclick = () => { liveMode = true; btnLive.classList.add('active'); updateStreamSrc(); };
 btnRemote.onclick = () => {
   remoteControl = !remoteControl;
   btnRemote.classList.toggle('warn', remoteControl);
   remoteBar.classList.toggle('show', remoteControl);
 };
 
-let authToken = sessionStorage.getItem('wga_auth_token') || '';
+const qsToken = urlParams.get('token') || '';
+if (qsToken) sessionStorage.setItem('wga_auth_token', qsToken);
+let authToken = qsToken || sessionStorage.getItem('wga_auth_token') || '';
 function authHeaders(extra = {}) {
   const h = { ...extra };
   if (authToken) h['Authorization'] = 'Bearer ' + authToken;
@@ -180,7 +219,7 @@ document.getElementById('btnApproveBase').onclick = async () => {
 };
 
 function refreshFrame() {
-  if (!paused && liveMode) {
+  if (!paused && liveMode && !streamMode) {
     const nxt = new Image();
     nxt.onload = () => { img.src = nxt.src; };
     nxt.src = withTokenQs(`/live.jpg?max_w=1080&som=${showSom ? 1 : 0}&session=${encodeURIComponent(currentSession)}&t=${Date.now()}`);
@@ -214,6 +253,16 @@ async function refreshEvents() {
     const h = data.health || {};
     const events = data.events || [];
     evCount.textContent = String(events.length);
+
+    if (h.remote_url) {
+      virtualPill.textContent = `SANDBOX REMOTO`;
+    } else if (h.isolated_desktop) {
+      virtualPill.textContent = `VIRTUAL · Desktop Isolado`;
+    } else if (h.no_steal) {
+      virtualPill.textContent = `NO-STEAL · Background`;
+    } else {
+      virtualPill.textContent = `DESKTOP PADRAO`;
+    }
 
     if (h.perf_latest) {
       const p = h.perf_latest;
@@ -284,6 +333,7 @@ async function refreshEvents() {
 setInterval(refreshFrame, 450);
 setInterval(refreshEvents, 800);
 setInterval(refreshSessions, 2500);
+updateStreamSrc();
 refreshEvents();
 refreshSessions();
 </script>

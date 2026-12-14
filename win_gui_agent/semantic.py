@@ -70,10 +70,18 @@ LBN_SELCHANGE = 1
 # ---------------------------------------------------------------------------
 # Pure Win32 Clipboard (zero external deps)
 # ---------------------------------------------------------------------------
+def _open_clipboard_retry(retries: int = 8, delay_s: float = 0.03) -> None:
+    for i in range(max(1, retries)):
+        if u32.OpenClipboard(None):
+            return
+        if i + 1 < retries:
+            time.sleep(delay_s)
+    raise RuntimeError("Falha ao abrir a area de transferencia do Windows.")
+
+
 def clipboard_get() -> str:
     """Read current Unicode text from the Windows clipboard."""
-    if not u32.OpenClipboard(None):
-        raise RuntimeError("Falha ao abrir a area de transferencia do Windows.")
+    _open_clipboard_retry()
     try:
         h = u32.GetClipboardData(CF_UNICODETEXT)
         if not h:
@@ -92,8 +100,7 @@ def clipboard_get() -> str:
 def clipboard_set(text: str) -> dict[str, Any]:
     """Write Unicode text into the Windows clipboard."""
     data = (str(text) + "\x00").encode("utf-16-le")
-    if not u32.OpenClipboard(None):
-        raise RuntimeError("Falha ao abrir a area de transferencia do Windows.")
+    _open_clipboard_retry()
     try:
         u32.EmptyClipboard()
         h = k32.GlobalAlloc(GMEM_MOVEABLE, len(data))

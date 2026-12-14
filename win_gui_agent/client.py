@@ -20,32 +20,58 @@ from win_gui_agent.runner import run_scenario
 from win_gui_agent.sandboxes import prune_orphans
 
 
+_ACTIVE_BASE_URL: str = ""
+_ACTIVE_AUTH_TOKEN: str | None = None
+
+
 def _auth_headers(token: str | None = None, *, is_json: bool = False) -> dict[str, str]:
     headers: dict[str, str] = {}
     if is_json:
         headers["Content-Type"] = "application/json"
-    tok = (token if token is not None else os.environ.get("WINGUI_AUTH_TOKEN", "")).strip()
+    eff = token if token is not None else (_ACTIVE_AUTH_TOKEN if _ACTIVE_AUTH_TOKEN is not None else os.environ.get("WINGUI_AUTH_TOKEN", ""))
+    tok = (eff or "").strip()
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     return headers
 
 
-def _post(port: int, path: str, payload: dict[str, Any], token: str | None = None) -> dict[str, Any]:
-    url = f"http://127.0.0.1:{int(port)}{path}"
+def _resolve_daemon_url(port: int, base_url: str | None = None) -> str:
+    raw = (base_url or _ACTIVE_BASE_URL or os.environ.get("WINGUI_DAEMON_URL", "")).strip().rstrip("/")
+    if raw:
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"URL de daemon invalida (esperado http:// ou https://): {raw!r}")
+        return raw
+    return f"http://127.0.0.1:{int(port)}"
+
+
+def _post(
+    port: int,
+    path: str,
+    payload: dict[str, Any],
+    token: str | None = None,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    url = f"{_resolve_daemon_url(port, base_url)}{path}"
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=_auth_headers(token, is_json=True), method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=220) as resp:  # nosec B310 - scheme fixed to http://127.0.0.1
+        with urllib.request.urlopen(req, timeout=220) as resp:  # nosec B310 - scheme validated in _resolve_daemon_url
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {exc.code} em {path}: {body}") from exc
 
 
-def _get(port: int, path: str, token: str | None = None) -> dict[str, Any]:
-    url = f"http://127.0.0.1:{int(port)}{path}"
+def _get(
+    port: int,
+    path: str,
+    token: str | None = None,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    url = f"{_resolve_daemon_url(port, base_url)}{path}"
     req = urllib.request.Request(url, headers=_auth_headers(token, is_json=False), method="GET")
-    with urllib.request.urlopen(req, timeout=30) as resp:  # nosec B310 - scheme fixed to http://127.0.0.1
+    with urllib.request.urlopen(req, timeout=30) as resp:  # nosec B310 - scheme validated in _resolve_daemon_url
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -87,6 +113,8 @@ def _parse_viewports(items: list[str] | None) -> list[Any] | None:
 
 def _add_session_opts(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--port", type=int, default=18765)
+    sp.add_argument("--url", default=None, help="Remote daemon base URL (e.g. http://<sandbox-ip>:18765 or WINGUI_DAEMON_URL).")
+    sp.add_argument("--auth-token", default=None, help="Optional Bearer token (or WINGUI_AUTH_TOKEN).")
     sp.add_argument("--session", default="default", help="Named session ID (default='default').")
 
 
@@ -122,6 +150,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output.")
     sp.add_argument("--fast", action="store_true", help="Skip PowerShell WinRT probe for ultra-fast check.")
 
+    sp = sub.add_parser("preview", help="Open floating non-stealing Picture-in-Picture (PiP) monitor or browser live stream.")
+    _add_session_opts(sp)
+    sp.add_argument("--fps", type=float, default=4.0, help="Live refresh rate (0.5 - 15 FPS).")
+    sp.add_argument("--width", type=int, default=520)
+    sp.add_argument("--height", type=int, default=360)
+    sp.add_argument("--browser", action="store_true", help="Open full web viewer in browser instead of floating PiP window.")
+    sp.add_argument("--no-topmost", action="store_true", help="Do not pin PiP window always-on-top.")
+
+    sp = sub.add_parser("sandbox-launch", help="Generate .wsb and launch an isolated Windows Sandbox running WinGuiAgent daemon.")
+    sp.add_argument("--exe", default="", help="Optional host executable whose folder will be mapped read-only into Sandbox.")
+    sp.add_argument("--port", type=int, default=18765)
+    sp.add_argument("--memory-mb", type=int, default=4096)
+    sp.add_argument("--vgpu", choices=["Default", "Enable", "Disable"], default="Default")
+    sp.add_argument("--wait-ready-s", type=float, default=90.0)
+    sp.add_argument("--dry-run", action="store_true", help="Only generate .wsb and bootstrap.ps1 without launching WindowsSandbox.exe.")
+    sp.add_argument("--open-preview", choices=["none", "pip", "browser"], default="none")
+
     sp = sub.add_parser("health", help="Check daemon health, UIPI status, and latest perf metrics.")
     _add_session_opts(sp)
 
@@ -133,12 +178,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--all", action="store_true")
     sp.add_argument("--include-minimized", action="store_true")
 
-    sp = sub.add_parser("start", help="Launch ANY Windows executable (optional sandbox, isolated desktop, auto-wait, video).")
+    sp = sub.add_parser("start", help="Launch ANY Windows executable (optional sandbox, isolated desktop, no_steal, auto-wait, video).")
     _add_session_opts(sp)
     sp.add_argument("--exe", help="Path or command name of executable.")
     sp.add_argument("--profile", help="Optional JSON profile path.")
-    sp.add_argument("--sandbox", choices=["none", "tempdir", "sqlite", "config_backup", "firebird_sky"])
+    sp.add_argument("--sandbox", choices=["none", "tempdir", "sqlite", "config_backup", "firebird_sky", "windows_sandbox"])
     sp.add_argument("--input-mode", choices=["auto", "background", "uia", "foreground"], default="auto")
+    sp.add_argument("--allow-steal", action="store_true", help="Disable no_steal guard to allow foreground/SendInput on primary desktop.")
+    sp.add_argument("--remote-url", default=None, help="Bind this session to a remote WinGuiAgent daemon (Windows Sandbox/VM).")
     sp.add_argument("--auto-wait", type=float, default=0.0, help="Playwright-style default auto-wait timeout (seconds).")
     sp.add_argument("--isolated-desktop", action="store_true", help="Run inside a dedicated CreateDesktopW desktop.")
     sp.add_argument("--record-video", action="store_true", help="Continuously capture session.gif (and .mp4 if ffmpeg exists).")
@@ -169,6 +216,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--cls")
     sp.add_argument("--title")
     sp.add_argument("--input-mode", choices=["auto", "background", "uia", "foreground"], default="auto")
+    sp.add_argument("--allow-steal", action="store_true", help="Disable no_steal guard to allow foreground/SendInput on primary desktop.")
+    sp.add_argument("--remote-url", default=None, help="Attach to an app running on a remote WinGuiAgent daemon.")
     sp.add_argument("--auto-wait", type=float, default=0.0)
     sp.add_argument("--no-capture", action="store_true")
     sp.add_argument("--no-annotate", action="store_true")
@@ -555,6 +604,47 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(format_doctor_text(rep))
         return 0 if rep["ok"] else 1
+    if args.cmd == "preview":
+        from win_gui_agent.live_pip import open_live_preview, run_pip_window
+
+        base_u = _resolve_daemon_url(args.port, args.url)
+        tok = (args.auth_token or os.environ.get("WINGUI_AUTH_TOKEN", "")).strip()
+        if args.browser:
+            info = open_live_preview("browser", base_u, session=args.session, token=tok, fps=args.fps)
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+            return 0
+        return run_pip_window(
+            base_u,
+            session=args.session,
+            token=tok,
+            fps=args.fps,
+            width=args.width,
+            height=args.height,
+            topmost=not args.no_topmost,
+        )
+    if args.cmd == "sandbox-launch":
+        from win_gui_agent.config import WindowsSandboxConfig
+        from win_gui_agent.live_pip import open_live_preview
+        from win_gui_agent.sandboxes.windows_sandbox import WindowsSandboxProvider
+
+        cfg = WindowsSandboxConfig(
+            vgpu=args.vgpu,
+            memory_mb=args.memory_mb,
+            port=args.port,
+            wait_ready_s=args.wait_ready_s,
+        )
+        sb = WindowsSandboxProvider(cfg, exe_path=args.exe)
+        info = sb.prepare(launch=not args.dry_run, wait_ready=not args.dry_run)
+        info["auth_token"] = sb.auth_token
+        if info.get("remote_url") and args.open_preview != "none":
+            info["live_viewer"] = open_live_preview(
+                args.open_preview,
+                str(info["remote_url"]),
+                session="default",
+                token=sb.auth_token,
+            )
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
     if args.cmd == "run":
         report = run_scenario(
             args.scenario,
@@ -599,6 +689,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     sess = getattr(args, "session", "default")
+    global _ACTIVE_BASE_URL, _ACTIVE_AUTH_TOKEN
+    prev_url, prev_tok = _ACTIVE_BASE_URL, _ACTIVE_AUTH_TOKEN
+    _ACTIVE_BASE_URL = (getattr(args, "url", None) or "").strip()
+    _ACTIVE_AUTH_TOKEN = getattr(args, "auth_token", None)
     try:
         if args.cmd == "health":
             res = _get(args.port, f"/health?session={urllib.parse.quote(sess)}")
@@ -607,56 +701,60 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "windows":
             res = _post(args.port, "/windows", {"session": sess, "all": args.all, "include_minimized": args.include_minimized})
         elif args.cmd == "start":
-            res = _post(
-                args.port,
-                "/start",
-                {
-                    "session": sess,
-                    "exe_path": args.exe,
-                    "profile": args.profile,
-                    "sandbox": args.sandbox,
-                    "input_mode": args.input_mode,
-                    "auto_wait_s": args.auto_wait,
-                    "isolated_desktop": args.isolated_desktop,
-                    "record_video": args.record_video,
-                    "video_fps": args.video_fps,
-                    "cwd": args.cwd,
-                    "env": _parse_kv_list(args.env),
-                    "extra_args": args.arg,
-                    "seed_files": args.seed_file,
-                    "isolate_appdata": args.isolate_appdata,
-                    "sqlite_db": args.sqlite_db,
-                    "config_files": args.config_file,
-                    "config_reg_keys": args.config_reg_key,
-                    "source_fdb": args.fdb,
-                    "fb_port": args.fb_port,
-                    "reg_base_key": args.reg_base_key,
-                    "xml_name": args.xml_name,
-                    "wait_s": args.wait,
-                    "capture": not args.no_capture,
-                    "annotate": not args.no_annotate,
-                    "grid": args.grid,
-                    "ocr_enrich": args.ocr_enrich,
-                    "prefer_gpu": args.prefer_gpu,
-                },
-            )
+            start_payload: dict[str, Any] = {
+                "session": sess,
+                "exe_path": args.exe,
+                "profile": args.profile,
+                "sandbox": args.sandbox,
+                "input_mode": args.input_mode,
+                "no_steal": not bool(args.allow_steal),
+                "auto_wait_s": args.auto_wait,
+                "isolated_desktop": args.isolated_desktop,
+                "record_video": args.record_video,
+                "video_fps": args.video_fps,
+                "cwd": args.cwd,
+                "env": _parse_kv_list(args.env),
+                "extra_args": args.arg,
+                "seed_files": args.seed_file,
+                "isolate_appdata": args.isolate_appdata,
+                "sqlite_db": args.sqlite_db,
+                "config_files": args.config_file,
+                "config_reg_keys": args.config_reg_key,
+                "source_fdb": args.fdb,
+                "fb_port": args.fb_port,
+                "reg_base_key": args.reg_base_key,
+                "xml_name": args.xml_name,
+                "wait_s": args.wait,
+                "capture": not args.no_capture,
+                "annotate": not args.no_annotate,
+                "grid": args.grid,
+                "ocr_enrich": args.ocr_enrich,
+                "prefer_gpu": args.prefer_gpu,
+            }
+            if args.remote_url:
+                start_payload["remote_url"] = args.remote_url
+                if args.auth_token:
+                    start_payload["auth_token"] = args.auth_token
+            res = _post(args.port, "/start", start_payload)
         elif args.cmd == "attach":
-            res = _post(
-                args.port,
-                "/attach",
-                {
-                    "session": sess,
-                    "pid": args.pid,
-                    "process_name": args.process_name,
-                    "window_cls": args.cls,
-                    "window_title": args.title,
-                    "input_mode": args.input_mode,
-                    "auto_wait_s": args.auto_wait,
-                    "capture": not args.no_capture,
-                    "annotate": not args.no_annotate,
-                    "grid": args.grid,
-                },
-            )
+            attach_payload: dict[str, Any] = {
+                "session": sess,
+                "pid": args.pid,
+                "process_name": args.process_name,
+                "window_cls": args.cls,
+                "window_title": args.title,
+                "input_mode": args.input_mode,
+                "no_steal": not bool(args.allow_steal),
+                "auto_wait_s": args.auto_wait,
+                "capture": not args.no_capture,
+                "annotate": not args.no_annotate,
+                "grid": args.grid,
+            }
+            if args.remote_url:
+                attach_payload["remote_url"] = args.remote_url
+                if args.auth_token:
+                    attach_payload["auth_token"] = args.auth_token
+            res = _post(args.port, "/attach", attach_payload)
         elif args.cmd == "inspect":
             res = _post(
                 args.port,
@@ -1143,6 +1241,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"error": str(exc)}, ensure_ascii=False, indent=2), file=sys.stderr)
         return 1
+    finally:
+        _ACTIVE_BASE_URL = prev_url
+        _ACTIVE_AUTH_TOKEN = prev_tok
 
 
 if __name__ == "__main__":

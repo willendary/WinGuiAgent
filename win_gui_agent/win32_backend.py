@@ -12,7 +12,7 @@ from typing import Any, Iterable
 
 from PIL import Image, ImageDraw
 
-from win_gui_agent.errors import WindowNotFoundError
+from win_gui_agent.errors import PolicyDeniedError, WindowNotFoundError
 import uiautomation as auto
 
 u32 = ctypes.windll.user32
@@ -217,6 +217,7 @@ SW_HIDE = 0
 SW_SHOWNORMAL = 1
 SW_SHOWMINIMIZED = 2
 SW_SHOWMAXIMIZED = 3
+SW_SHOWNOACTIVATE = 4
 SW_RESTORE = 9
 
 TH32CS_SNAPPROCESS = 0x00000002
@@ -950,8 +951,31 @@ def capture_composite_frame(
 # ---------------------------------------------------------------------------
 # Focus, Child Resolution, SendInput & Win32 Input Primitives
 # ---------------------------------------------------------------------------
-def focus_window_control(hwnd: int) -> None:
-    """Attach thread input briefly so SetFocus works reliably even inside an isolated desktop."""
+def is_on_isolated_desktop() -> bool:
+    """Return True when the current thread runs on a non-Default Win32 desktop (CreateDesktopW)."""
+    try:
+        from win_gui_agent.desktop import get_current_desktop_name
+
+        name = get_current_desktop_name().strip().lower()
+        return bool(name and name != "default")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _enforce_no_steal_input(input_mode: str, no_steal: bool, operation: str) -> None:
+    if no_steal and input_mode in ("foreground", "sendinput"):
+        raise PolicyDeniedError(
+            f"Operacao '{operation}' com modo '{input_mode}' bloqueada por no_steal=True (evita roubar mouse/foco).",
+            hint="Use input_mode='auto'/'background', isolated_desktop=True ou sandbox='windows_sandbox' para isolamento total.",
+            details={"operation": operation, "input_mode": input_mode, "no_steal": True},
+        )
+
+
+def focus_window_control(hwnd: int, *, no_steal: bool = False) -> None:
+    """Focus control safely: skips AttachThreadInput/SetFocus on the user's primary desktop when no_steal=True."""
+    if no_steal and not is_on_isolated_desktop():
+        u32.PostMessageW(hwnd, WM_SETFOCUS, 0, 0)
+        return
     wpid = wt.DWORD()
     target_tid = u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
     cur_tid = k32.GetCurrentThreadId()
@@ -1055,8 +1079,10 @@ def click_at_screen(
     right: bool = False,
     middle: bool = False,
     input_mode: str = "background",
+    no_steal: bool = False,
 ) -> dict[str, Any]:
     """Click at absolute screen coordinates via background PostMessageW or foreground SendInput."""
+    _enforce_no_steal_input(input_mode, no_steal, "click")
     target_hwnd, cx, cy = resolve_deepest_child_at_screen_point(parent_hwnd, screen_x, screen_y)
     if input_mode == "foreground":
         u32.SetForegroundWindow(parent_hwnd)
@@ -1087,7 +1113,7 @@ def click_at_screen(
             "screen_xy": [screen_x, screen_y],
         }
 
-    focus_window_control(target_hwnd)
+    focus_window_control(target_hwnd, no_steal=no_steal)
     _post_mouse_click(target_hwnd, cx, cy, double=double, right=right, middle=middle)
     return {
         "method": "win32_post_click",
@@ -1104,7 +1130,14 @@ def bm_click_timeout(hwnd: int, timeout_ms: int = 500) -> bool:
     return bool(u32.SendMessageTimeoutW(hwnd, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, timeout_ms, ctypes.byref(res)))
 
 
-def hover_at_screen(parent_hwnd: int, screen_x: int, screen_y: int, input_mode: str = "background") -> dict[str, Any]:
+def hover_at_screen(
+    parent_hwnd: int,
+    screen_x: int,
+    screen_y: int,
+    input_mode: str = "background",
+    no_steal: bool = False,
+) -> dict[str, Any]:
+    _enforce_no_steal_input(input_mode, no_steal, "hover")
     target_hwnd, cx, cy = resolve_deepest_child_at_screen_point(parent_hwnd, screen_x, screen_y)
     if input_mode == "foreground":
         u32.SetForegroundWindow(parent_hwnd)
@@ -1124,7 +1157,9 @@ def drag_between_screen(
     duration_s: float = 0.25,
     right: bool = False,
     input_mode: str = "background",
+    no_steal: bool = False,
 ) -> dict[str, Any]:
+    _enforce_no_steal_input(input_mode, no_steal, "drag")
     steps = max(2, int(steps))
     sleep_step = max(0.005, float(duration_s) / steps)
     target_hwnd, cx1, cy1 = resolve_deepest_child_at_screen_point(parent_hwnd, sx1, sy1)
@@ -1150,7 +1185,7 @@ def drag_between_screen(
     down_msg = WM_RBUTTONDOWN if right else WM_LBUTTONDOWN
     up_msg = WM_RBUTTONUP if right else WM_LBUTTONUP
     btn_flag = MK_RBUTTON if right else MK_LBUTTON
-    focus_window_control(target_hwnd)
+    focus_window_control(target_hwnd, no_steal=no_steal)
     u32.PostMessageW(target_hwnd, down_msg, btn_flag, _make_lparam(cx1, cy1))
     for i in range(1, steps + 1):
         ix = int(round(cx1 + (cx2 - cx1) * (i / steps)))
@@ -1168,8 +1203,10 @@ def scroll_at_screen(
     screen_y: int | None = None,
     horizontal: bool = False,
     input_mode: str = "background",
+    no_steal: bool = False,
 ) -> dict[str, Any]:
     """Scroll vertically or horizontally (positive = up/right, negative = down/left)."""
+    _enforce_no_steal_input(input_mode, no_steal, "scroll")
     if screen_x is None or screen_y is None:
         screen_x, screen_y = center_screen_xy(parent_hwnd)
     target_hwnd, _, _ = resolve_deepest_child_at_screen_point(parent_hwnd, screen_x, screen_y)
@@ -1192,7 +1229,7 @@ def scroll_at_screen(
     msg = WM_MOUSEHWHEEL if horizontal else WM_MOUSEWHEEL
     wparam = ((wheel_val & 0xFFFF) << 16)
     lparam = _make_lparam(screen_x, screen_y)
-    focus_window_control(target_hwnd)
+    focus_window_control(target_hwnd, no_steal=no_steal)
     u32.PostMessageW(target_hwnd, msg, wparam, lparam)
     return {
         "method": "win32_post_scroll",
@@ -1264,13 +1301,14 @@ def _send_unicode_text_sendinput(text: str) -> None:
         time.sleep(0.008)
 
 
-def send_key(target_hwnd: int, key: str, input_mode: str = "background") -> dict[str, Any]:
+def send_key(target_hwnd: int, key: str, input_mode: str = "background", no_steal: bool = False) -> dict[str, Any]:
     """Send a single key or modifier chord (e.g. ENTER, CTRL+S, ALT+F4, SHIFT+TAB)."""
+    _enforce_no_steal_input(input_mode, no_steal, "key")
     mods, vk, main = parse_key_chord(key)
     norm_key = "+".join([*mods, main])
 
     if get_class_name(target_hwnd) != "#32768":
-        focus_window_control(target_hwnd)
+        focus_window_control(target_hwnd, no_steal=no_steal)
 
     # Fast reliable Win32 edit shortcuts in background mode
     if input_mode != "foreground" and mods == ["CTRL"]:
@@ -1332,8 +1370,10 @@ def type_into(
     press_enter: bool = False,
     uia_node: Any = None,
     screen_xy: list[int] | None = None,
+    no_steal: bool = False,
 ) -> dict[str, Any]:
     """Type text into a control using auto/char/settext/uia/sendinput strategies."""
+    _enforce_no_steal_input(mode, no_steal, "type")
     # Mode UIA (works great on WPF / WinUI / Electron / UWP controls that expose ValuePattern)
     if mode == "uia" or (mode == "auto" and uia_node is not None and not target_hwnd):
         if uia_node is None and target_hwnd:
@@ -1349,7 +1389,7 @@ def type_into(
                     vp.SetValue(final_text)
                     if press_enter and target_hwnd:
                         time.sleep(0.04)
-                        send_key(target_hwnd, "ENTER")
+                        send_key(target_hwnd, "ENTER", no_steal=no_steal)
                     return {
                         "target_hwnd": int(target_hwnd or 0),
                         "cls": get_class_name(target_hwnd) if target_hwnd else (uia_node.ClassName or ""),
@@ -1392,7 +1432,7 @@ def type_into(
     u32.ScreenToClient(target_hwnd, ctypes.byref(pt))
     _post_mouse_click(target_hwnd, pt.x, pt.y, double=False)
     time.sleep(0.05)
-    focus_window_control(target_hwnd)
+    focus_window_control(target_hwnd, no_steal=no_steal)
 
     if clear:
         res = ctypes.c_size_t()
@@ -1419,7 +1459,7 @@ def type_into(
 
     if press_enter:
         time.sleep(0.04)
-        send_key(target_hwnd, "ENTER")
+        send_key(target_hwnd, "ENTER", no_steal=no_steal)
 
     return {
         "target_hwnd": target_hwnd,

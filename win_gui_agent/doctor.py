@@ -220,6 +220,23 @@ def run_doctor(*, port: int = 18765, check_winrt: bool = True) -> dict[str, Any]
                 remediation="Use modo background/auto padrao ou execute em sessao interativa WinSta0.",
             )
 
+    # 8b. Windows Sandbox (.wsb full isolation)
+    if is_win:
+        from win_gui_agent.sandboxes.windows_sandbox import check_windows_sandbox_available
+
+        wsb = check_windows_sandbox_available()
+        _add(
+            "windows_sandbox",
+            "pass" if wsb["available"] else "warn",
+            (
+                f"Windows Sandbox disponivel ({wsb['exe_path']})"
+                if wsb["available"]
+                else "Windows Sandbox desabilitado/indisponivel (opcional para isolamento total)"
+            ),
+            details=wsb,
+            remediation=None if wsb["available"] else f"Opcional (Windows Pro/Enterprise): {wsb['enable_command']}",
+        )
+
     # 9. Daemon Port
     port_free = _check_port_available("127.0.0.1", port)
     _add(

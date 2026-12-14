@@ -364,6 +364,7 @@ def click_grounded_element(
     right: bool = False,
     middle: bool = False,
     input_mode: str = "auto",
+    no_steal: bool = False,
 ) -> dict[str, Any]:
     """Click a resolved element using UIA patterns when appropriate or Win32/SendInput coordinates."""
     sx, sy = el["center_screen"]
@@ -415,6 +416,7 @@ def click_grounded_element(
         right=right,
         middle=middle,
         input_mode=eff_mode,
+        no_steal=no_steal,
     )
     res["resolved_by"] = how
     res["ref"] = el.get("ref")
@@ -508,6 +510,7 @@ def click_grounded_self_healing(
     middle: bool = False,
     input_mode: str = "auto",
     self_heal: bool = True,
+    no_steal: bool = False,
 ) -> dict[str, Any]:
     """Execute click with before/after visual verification and automatic fallback strategies when no effect is observed."""
     from win_gui_agent.vision import compute_frame_diff_ratio
@@ -523,7 +526,7 @@ def click_grounded_self_healing(
 
     attempts: list[str] = []
     res = click_grounded_element(
-        parent_hwnd, el, how, double=double, right=right, middle=middle, input_mode=input_mode
+        parent_hwnd, el, how, double=double, right=right, middle=middle, input_mode=input_mode, no_steal=no_steal
     )
     attempts.append(str(res.get("method", "primary")))
 
@@ -583,7 +586,7 @@ def click_grounded_self_healing(
                         pass
         else:
             sx, sy = el["center_screen"]
-            res2 = click_at_screen(parent_hwnd, sx, sy, input_mode="background")
+            res2 = click_at_screen(parent_hwnd, sx, sy, input_mode="background", no_steal=no_steal)
             attempts.append(f"heal:{res2['method']}")
             changed, diff_ratio, win_changed = _check_effect()
             if changed:
@@ -619,6 +622,7 @@ def type_into_grounded_element(
     clear: bool = True,
     mode: str = "auto",
     press_enter: bool = False,
+    no_steal: bool = False,
 ) -> dict[str, Any]:
     """Type into a grounded element (ref/name/aid/child_idx) or relative (x, y) point."""
     uia_node = None
@@ -640,6 +644,7 @@ def type_into_grounded_element(
             press_enter=press_enter,
             uia_node=uia_node,
             screen_xy=[sx, sy],
+            no_steal=no_steal,
         )
         res["resolved_by"] = how
         res["ref"] = el.get("ref")
@@ -654,6 +659,7 @@ def type_into_grounded_element(
             mode=mode,
             press_enter=press_enter,
             screen_xy=[sx, sy],
+            no_steal=no_steal,
         )
         res["resolved_by"] = f"point:({x},{y})"
         return res
@@ -665,6 +671,7 @@ def type_into_grounded_element(
         clear=clear,
         mode=mode,
         press_enter=press_enter,
+        no_steal=no_steal,
     )
     res["resolved_by"] = "window"
     return res

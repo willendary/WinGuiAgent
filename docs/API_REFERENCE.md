@@ -11,13 +11,14 @@ Erros retornam status HTTP semântico (`400`/`401`/`403`/`404`/`408`/`409`/`413`
 
 | Rota | Query Params | Retorno |
 | :--- | :--- | :--- |
-| `GET /` ou `/index.html` | — | **Monitor Visual Ao Vivo Interativo** (seletor de sessão, toggle SoM, controle remoto clique/texto/tecla, botão **Aprovar Baseline**, métricas RAM/GDI/USER e alerta UIPI). |
-| `GET /health` | `session` | Estado da sessão: `ok`, `active_pid`, `mode`, `input_mode`, `sandbox`, `desktop`, `uipi`, `perf`, `video_active`, `recorded_steps`, `out_dir`, `tmp_dir`. |
+| `GET /`, `/index.html` ou `/viewer` | `session`, `compact=0\|1`, `stream=0\|1`, `fps=4`, `token` | **Monitor Visual Ao Vivo Interativo** (streaming MJPEG contínuo ou snapshots, layout compacto PiP, toggle SoM, controle remoto clique/texto/tecla, botão **Aprovar Baseline**, badge `VIRTUAL`/`SANDBOX REMOTO` e métricas RAM/GDI/USER). |
+| `GET /health` | `session` | Estado da sessão: `ok`, `active_pid`, `mode`, `input_mode`, `no_steal`, `isolated_desktop`, `sandbox`, `desktop`, `remote_url`, `uipi`, `perf`, `video_active`, `recorded_steps`, `out_dir`, `tmp_dir`. |
 | `GET /sessions` | — | Lista todas as sessões ativas no `SessionManager` com seus respectivos `health`. |
 | `GET /windows` | `session`, `all=0\|1` | Lista de janelas visíveis da sessão ou de todo o desktop. |
 | `GET /events` | `session` | Snapshot de `health`, `crash_detected`, `mad_except_detected`, `last_click`, `uipi`, `perf` e array `events`. |
 | `GET /perf` | `session` | Resumo de telemetria de recursos (`ram_mb`, `private_mb`, `gdi_handles`, `user_handles`, `cpu_s`, latência e `warnings`). |
-| `GET /live.jpg` | `session`, `max_w=1080`, `som=0\|1` | Frame JPEG composto de todas as janelas da sessão (com último clique e caixas SoM opcionais). |
+| `GET /live.jpg` | `session`, `max_w=1080`, `som=0\|1`, `token` | Frame JPEG composto de todas as janelas da sessão (com último clique e caixas SoM opcionais). |
+| `GET /stream.mjpeg` | `session`, `fps=4`, `max_w=1080`, `som=0\|1`, `max_frames`, `token` | Stream MJPEG contínuo (`multipart/x-mixed-replace; boundary=wgaframe`) para acompanhamento ao vivo de Desktop Isolado ou Windows Sandbox. |
 | `GET /shots/<arquivo>` | `session` | Serve screenshots PNG/JPG armazenados no `out_dir` da sessão. |
 | `GET /video/<arquivo>` | `session` | Serve `session.gif` / `session.mp4` gravados no `out_dir` da sessão. |
 
@@ -29,7 +30,7 @@ Auto-Wait: `timeout_s` (sobrescreve `auto_wait_s` da sessão).
 
 | Rota | Payload Principal | Retorno / Observações |
 | :--- | :--- | :--- |
-| `POST /start` | `session`, `exe_path`, `args`, `cwd`, `env`, `profile`, `sandbox` (`none`/`tempdir`/`sqlite`/`config_backup`/`firebird_sky`), `sqlite_db`, `config_files`, `config_reg_keys`, `source_fdb`, `isolated_desktop`, `input_mode`, `auto_wait_s`, `ocr_enrich`, `prefer_gpu`, `record_video`, `video_fps`, `wait_s` | Inicia o executável com checagem automática de UIPI, coleta inicial de recursos e snapshot. |
+| `POST /start` | `session`, `exe_path`, `args`, `cwd`, `env`, `profile`, `sandbox` (`none`/`tempdir`/`sqlite`/`config_backup`/`firebird_sky`/`windows_sandbox`), `sqlite_db`, `config_files`, `config_reg_keys`, `source_fdb`, `isolated_desktop`, `no_steal`, `remote_url`, `auth_token`, `input_mode`, `auto_wait_s`, `ocr_enrich`, `prefer_gpu`, `record_video`, `video_fps`, `wait_s` | Inicia o executável (local, em Desktop Isolado ou em Windows Sandbox/daemon remoto) com checagem de UIPI, proteção `no_steal` e snapshot. |
 | `POST /attach` | `session`, `pid` \| `process_name` \| `window_cls` \| `window_title`, `input_mode`, `auto_wait_s`, `record_video` | Conecta a app aberto (sem fechá-lo no `/stop`), inclui diagnóstico UIPI. |
 | `POST /sessions` | `{}` | Lista todas as sessões nomeadas. |
 | `POST /diff-sessions` | `session_a`, `session_b`, `max_diff_ratio`, `max_shift_px`, `min_ssim`, `out_path` | Compara visualmente duas sessões ativas em paralelo com SSIM e 3-painéis PNG. |
