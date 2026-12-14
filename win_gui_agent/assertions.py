@@ -1,0 +1,202 @@
+# -*- coding: utf-8 -*-
+"""Visual & functional assertion engine for automated GUI verification."""
+from __future__ import annotations
+
+import pathlib
+from typing import Any, TYPE_CHECKING
+
+from win_gui_agent.crash import detect_crashes_in_windows
+from win_gui_agent.grounding import collect_elements, resolve_element
+from win_gui_agent.vision import compare_images, find_template_in_image, find_text_in_ocr, run_windows_ocr
+from win_gui_agent.win32_backend import capture_window_image, enum_all_windows, norm_label, select_window
+
+if TYPE_CHECKING:
+    from win_gui_agent.daemon import GuiSessionController
+
+
+def evaluate_assertion(controller: "GuiSessionController", spec: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate a declarative GUI or visual assertion against the live session."""
+    kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
+    if not kind:
+        raise ValueError("Assertion requires 'kind' (e.g. window_exists, control_text, text_visible, visual_match, template_match, no_crash).")
+
+    pids = controller._active_pids()
+    wins = enum_all_windows(pids=pids) if pids else []
+
+    if kind == "no_crash":
+        alive = controller._is_target_alive()
+        crashes = detect_crashes_in_windows(wins) if alive else []
+        passed = alive and not crashes
+        msg = "Processo ativo sem crashes." if passed else (
+            "Processo alvo encerrou inesperadamente." if not alive else f"Detectados {len(crashes)} erros/crashes."
+        )
+        return {"passed": passed, "kind": kind, "message": msg, "details": {"alive": alive, "crashes": crashes}}
+
+    if kind in ("window_exists", "window_gone"):
+        cls = spec.get("window_cls") or spec.get("cls")
+        title = spec.get("window_title") or spec.get("title")
+        matched = [
+            w
+            for w in wins
+            if (not cls or cls.lower() in w["cls"].lower())
+            and (not title or title.lower() in w["title"].lower())
+        ]
+        if kind == "window_exists":
+            passed = bool(matched)
+            msg = f"Janela encontrada ({len(matched)})." if passed else f"Janela nao encontrada (cls={cls!r}, title={title!r})."
+        else:
+            passed = not bool(matched)
+            msg = "Janela ausente conforme esperado." if passed else f"Janela ainda aberta: {[w['title'] for w in matched]}."
+        return {"passed": passed, "kind": kind, "message": msg, "details": {"matched_count": len(matched), "windows": matched}}
+
+    # Assertions below operate on a target window
+    w = select_window(
+        pids,
+        hwnd=spec.get("hwnd"),
+        cls=spec.get("window_cls") or spec.get("cls"),
+        title=spec.get("window_title") or spec.get("title"),
+        ignore_classes=controller.profile.ignore_window_classes if controller.profile else (),
+    )
+
+    if kind in ("control_exists", "control_text", "control_enabled"):
+        elements, _, _ = collect_elements(w["hwnd"], max_depth=5, max_nodes=140, include_text_labels=True)
+        controller._elements_cache[w["hwnd"]] = elements
+        try:
+            el, how = resolve_element(
+                elements,
+                ref=spec.get("ref"),
+                name=spec.get("name"),
+                automation_id=spec.get("automation_id"),
+                control_type=spec.get("control_type"),
+                child_hwnd=spec.get("child_hwnd"),
+                child_idx=spec.get("child_idx"),
+            )
+        except RuntimeError as exc:
+            return {"passed": False, "kind": kind, "message": str(exc), "details": {"window": w["cls"]}}
+
+        if kind == "control_exists":
+            return {"passed": True, "kind": kind, "message": f"Controle encontrado via {how}.", "details": {"element": el}}
+
+        if kind == "control_enabled":
+            expected = bool(spec.get("expected", True))
+            actual = bool(el.get("enabled", True))
+            passed = actual == expected
+            return {
+                "passed": passed,
+                "kind": kind,
+                "message": f"enabled={actual} (esperado {expected}).",
+                "details": {"element": el, "expected": expected, "actual": actual},
+            }
+
+        expected_txt = str(spec.get("expected", ""))
+        exact = bool(spec.get("exact", False))
+        actual_txt = str(el.get("text") or el.get("name") or "")
+        if exact:
+            passed = norm_label(actual_txt) == norm_label(expected_txt)
+        else:
+            passed = norm_label(expected_txt) in norm_label(actual_txt)
+        return {
+            "passed": passed,
+            "kind": kind,
+            "message": f"Texto {'confere' if passed else 'diverge'}: atual={actual_txt!r}, esperado={expected_txt!r}.",
+            "details": {"element": el, "actual": actual_txt, "expected": expected_txt, "exact": exact},
+        }
+
+    if kind == "text_visible":
+        expected = str(spec.get("text") or spec.get("expected") or "")
+        if not expected:
+            raise ValueError("Assertion 'text_visible' requires 'text' or 'expected'.")
+        needle = norm_label(expected)
+        use_ocr = bool(spec.get("use_ocr", False))
+        ocr_fallback = bool(spec.get("ocr_fallback", True))
+
+        if not use_ocr:
+            elements, _, _ = collect_elements(w["hwnd"], max_depth=5, max_nodes=160, include_text_labels=True)
+            if needle in norm_label(w.get("title", "")):
+                return {"passed": True, "kind": kind, "message": f"Texto {expected!r} encontrado no titulo da janela.", "details": {"source": "window_title"}}
+            for el in elements:
+                if needle in norm_label(el.get("text", "")) or needle in norm_label(el.get("name", "")):
+                    return {
+                        "passed": True,
+                        "kind": kind,
+                        "message": f"Texto {expected!r} encontrado em controle ref={el.get('ref')}.",
+                        "details": {"source": "control", "element": el},
+                    }
+
+        if use_ocr or ocr_fallback:
+            _, _, img = capture_window_image(w["hwnd"], crop_dwm=True)
+            ocr_res = run_windows_ocr(img, lang=str(spec.get("lang", "auto")))
+            matches = find_text_in_ocr(ocr_res, expected)
+            if matches:
+                return {
+                    "passed": True,
+                    "kind": kind,
+                    "message": f"Texto {expected!r} encontrado via Windows OCR ({len(matches)} ocorrencias).",
+                    "details": {"source": "ocr", "matches": matches[:10]},
+                }
+            return {
+                "passed": False,
+                "kind": kind,
+                "message": f"Texto {expected!r} nao encontrado na janela (Win32/UIA/OCR).",
+                "details": {"source": "ocr", "ocr_text_preview": ocr_res.get("text", "")[:400]},
+            }
+
+        return {"passed": False, "kind": kind, "message": f"Texto {expected!r} nao encontrado em controles Win32/UIA.", "details": {}}
+
+    if kind == "visual_match":
+        baseline = spec.get("baseline")
+        if not baseline:
+            raise ValueError("Assertion 'visual_match' requires 'baseline' path.")
+        baseline_path = pathlib.Path(str(baseline))
+        _, _, cur_img = capture_window_image(w["hwnd"], crop_dwm=bool(spec.get("crop_dwm", True)))
+        cur_shot = controller._next_shot_path(w["cls"], "assert_cur")
+        cur_img.save(cur_shot)
+
+        if not baseline_path.is_file():
+            if spec.get("update_baseline", False):
+                baseline_path.parent.mkdir(parents=True, exist_ok=True)
+                cur_img.save(baseline_path)
+                return {
+                    "passed": True,
+                    "kind": kind,
+                    "message": f"Baseline criada em {baseline_path}.",
+                    "details": {"baseline": str(baseline_path), "created": True, "screenshot": str(cur_shot)},
+                }
+            raise FileNotFoundError(f"Imagem baseline nao encontrada: {baseline_path}")
+
+        diff_out = controller._next_shot_path(w["cls"], "diff")
+        cmp = compare_images(
+            baseline=baseline_path,
+            current=cur_img,
+            max_diff_ratio=float(spec.get("max_diff_ratio", 0.01)),
+            channel_tolerance=int(spec.get("channel_tolerance", 8)),
+            ignore_rects=spec.get("ignore_rects"),
+            diff_out_path=diff_out,
+        )
+        msg = (
+            f"Visual match OK (diff={cmp['diff_ratio'] * 100:.2f}% <= {cmp['max_diff_ratio'] * 100:.2f}%)."
+            if cmp["passed"]
+            else f"Regressao visual detectada (diff={cmp['diff_ratio'] * 100:.2f}% > {cmp['max_diff_ratio'] * 100:.2f}%)."
+        )
+        return {
+            "passed": cmp["passed"],
+            "kind": kind,
+            "message": msg,
+            "details": {**cmp, "screenshot": str(cur_shot), "baseline": str(baseline_path)},
+        }
+
+    if kind == "template_match":
+        tpl = spec.get("template") or spec.get("image")
+        if not tpl:
+            raise ValueError("Assertion 'template_match' requires 'template' image path.")
+        _, _, cur_img = capture_window_image(w["hwnd"], crop_dwm=bool(spec.get("crop_dwm", True)))
+        res = find_template_in_image(cur_img, str(tpl), threshold=float(spec.get("threshold", 0.85)))
+        passed = bool(res["found"])
+        msg = (
+            f"Template encontrado (score={res['best_score']:.3f})."
+            if passed
+            else f"Template nao encontrado (melhor score={res['best_score']:.3f} < {res['threshold']})."
+        )
+        return {"passed": passed, "kind": kind, "message": msg, "details": res}
+
+    raise ValueError(f"Tipo de assercao desconhecido: {kind!r}")

@@ -1,0 +1,23 @@
+{
+  "name": "sky-financeiro",
+  "exe_path": "C:\\Sky\\Financeiro\\Financeiro.exe",
+  "sandbox": "firebird_sky",
+  "input_mode": "background",
+  "ignore_window_classes": ["TfmSplash", "prgrAlertWndClass"],
+  "firebird_sky": {
+    "reg_base_key": "Software\\SkyInformatica\\FinanceiroDX\\BancoDados",
+    "xml_name": "financeiro.xml",
+    "extra_dbs": {
+      "10": {
+        "db_name": "auditoria.fdb",
+        "xml_name": "auditoria.xml"
+      }
+    },
+    "fb_port": 3050,
+    "isql_path": "C:\\HQbird\\Firebird25\\bin\\isql.exe",
+    "gfix_path": "C:\\HQbird\\Firebird25\\bin\\gfix.exe",
+    "fb_user": "SYSDBA",
+    "fb_password": "masterkey",
+    "temp_root": "D:\\temp_skydbval"
+  }
+}

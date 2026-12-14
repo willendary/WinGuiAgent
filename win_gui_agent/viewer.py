@@ -1,0 +1,412 @@
+# -*- coding: utf-8 -*-
+"""XSS-safe Live Monitor HTML view and interactive visual test report / replay generator."""
+from __future__ import annotations
+
+import html
+import json
+import pathlib
+from typing import Any
+
+LIVE_HTML = """<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>WinGuiAgent — Monitor Visual Ao Vivo</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b1120; --panel: #111827; --card: #1e293b; --border: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8;
+    --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, Segoe UI, sans-serif; background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh; }
+  header { display: flex; align-items: center; gap: 8px; padding: 7px 12px; background: var(--panel); border-bottom: 1px solid var(--border); font-size: 12px; flex-wrap: wrap; }
+  .badge { padding: 2px 9px; border-radius: 999px; font-weight: 700; font-size: 11px; letter-spacing: .3px; }
+  .b-ok { background: #14532d; color: #86efac; }
+  .b-wait { background: #451a03; color: #fcd34d; }
+  .b-err { background: #7f1d1d; color: #fca5a5; }
+  .b-off { background: #334155; color: #cbd5e1; }
+  .coords { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--accent); background: #0f172a; padding: 2px 7px; border-radius: 5px; border: 1px solid var(--border); }
+  .spacer { flex: 1; }
+  button { background: #1e293b; color: var(--text); border: 1px solid #475569; border-radius: 6px; padding: 4px 10px; font-size: 11px; cursor: pointer; }
+  button:hover { background: #334155; }
+  button.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
+  main { flex: 1; display: grid; grid-template-columns: 1fr 300px; min-height: 0; }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; grid-template-rows: 1fr 180px; } }
+  .stage { display: flex; align-items: center; justify-content: center; padding: 8px; overflow: hidden; background: #020617; position: relative; }
+  .stage img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 6px; border: 1px solid var(--border); background: #0f172a; cursor: crosshair; }
+  aside { border-left: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+  aside h2 { margin: 0; padding: 8px 10px; font-size: 11px; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; }
+  #log { flex: 1; overflow-y: auto; padding: 6px; font-size: 11px; display: flex; flex-direction: column; gap: 5px; }
+  .ev { padding: 6px 8px; border-radius: 6px; background: var(--card); border: 1px solid #1e293b; cursor: pointer; }
+  .ev:hover { border-color: var(--accent); }
+  .ev.pass { border-left: 3px solid var(--ok); }
+  .ev.fail { border-left: 3px solid var(--err); }
+  .ev .top { display: flex; justify-content: space-between; color: var(--muted); font-size: 10px; }
+  .ev .act { color: var(--accent); font-weight: 700; }
+  .ev .msg { margin-top: 3px; word-break: break-word; }
+</style>
+</head>
+<body>
+<header>
+  <strong>WinGuiAgent</strong>
+  <span id="badge" class="badge b-wait">CONECTANDO</span>
+  <span id="meta" style="color:var(--muted)"></span>
+  <span id="coords" class="coords">x: -, y: -</span>
+  <span class="spacer"></span>
+  <button id="btnSom">Caixas SoM</button>
+  <button id="btnLive" class="active">Ao Vivo</button>
+  <button id="btnPause">Pausar</button>
+</header>
+<main>
+  <div class="stage">
+    <img id="screen" alt="Tela do aplicativo em teste" src="/live.jpg?max_w=1080&som=0" />
+  </div>
+  <aside>
+    <h2><span>Eventos (<span id="evCount">0</span>)</span><span id="assertSummary"></span></h2>
+    <div id="log"></div>
+  </aside>
+</main>
+<script>
+let paused = false;
+let liveMode = true;
+let showSom = false;
+const img = document.getElementById('screen');
+const badge = document.getElementById('badge');
+const meta = document.getElementById('meta');
+const coords = document.getElementById('coords');
+const logEl = document.getElementById('log');
+const evCount = document.getElementById('evCount');
+const assertSummary = document.getElementById('assertSummary');
+const btnSom = document.getElementById('btnSom');
+const btnLive = document.getElementById('btnLive');
+const btnPause = document.getElementById('btnPause');
+
+btnSom.onclick = () => {
+  showSom = !showSom;
+  btnSom.classList.toggle('active', showSom);
+  refreshFrame();
+};
+btnPause.onclick = () => {
+  paused = !paused;
+  btnPause.textContent = paused ? 'Retomar' : 'Pausar';
+  btnPause.classList.toggle('active', paused);
+};
+btnLive.onclick = () => {
+  liveMode = true;
+  btnLive.classList.add('active');
+  refreshFrame();
+};
+
+img.addEventListener('mousemove', (e) => {
+  const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height || !img.naturalWidth) return;
+  const rx = Math.round(((e.clientX - rect.left) / rect.width) * img.naturalWidth);
+  const ry = Math.round(((e.clientY - rect.top) / rect.height) * img.naturalHeight);
+  coords.textContent = `x: ${rx}, y: ${ry}`;
+});
+
+function refreshFrame() {
+  if (!paused && liveMode) {
+    const nxt = new Image();
+    nxt.onload = () => { img.src = nxt.src; };
+    nxt.src = `/live.jpg?max_w=1080&som=${showSom ? 1 : 0}&t=${Date.now()}`;
+  }
+}
+
+async function refreshEvents() {
+  try {
+    const r = await fetch('/events', { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    const h = data.health || {};
+    const events = data.events || [];
+    evCount.textContent = String(events.length);
+
+    let passN = 0, failN = 0;
+    for (const ev of events) {
+      if (ev.passed === true) passN++;
+      if (ev.passed === false) failN++;
+    }
+    assertSummary.textContent = (passN + failN) ? `OK:${passN} FAIL:${failN}` : '';
+
+    if (data.crash_detected || data.mad_except_detected) {
+      badge.className = 'badge b-err';
+      badge.textContent = data.mad_except_detected ? 'MADEXCEPT' : 'CRASH';
+    } else if (h.active_pid) {
+      badge.className = 'badge b-ok';
+      badge.textContent = `ATIVO · PID ${h.active_pid}`;
+    } else {
+      badge.className = 'badge b-wait';
+      badge.textContent = 'AGUARDANDO';
+    }
+    const parts = [];
+    if (h.mode) parts.push(h.mode);
+    if (h.sandbox) parts.push('sandbox=' + h.sandbox);
+    if (h.server_profile) parts.push(h.server_profile);
+    meta.textContent = parts.join(' · ');
+
+    logEl.textContent = '';
+    for (const ev of [...events].reverse()) {
+      const div = document.createElement('div');
+      div.className = 'ev' + (ev.passed === true ? ' pass' : (ev.passed === false ? ' fail' : ''));
+      const top = document.createElement('div');
+      top.className = 'top';
+      const act = document.createElement('span');
+      act.className = 'act';
+      act.textContent = String(ev.action || '');
+      const tm = document.createElement('span');
+      tm.textContent = String(ev.time || '');
+      top.appendChild(act);
+      top.appendChild(tm);
+
+      const msg = document.createElement('div');
+      msg.className = 'msg';
+      const shotLabel = ev.diff_name ? ' [DIFF]' : (ev.annotated_name ? ' [SoM]' : (ev.screenshot_name ? ' [IMG]' : ''));
+      msg.textContent = String(ev.summary || '') + shotLabel;
+
+      div.appendChild(top);
+      div.appendChild(msg);
+
+      const previewFile = ev.diff_name || (showSom && ev.annotated_name) || ev.screenshot_name;
+      if (previewFile) {
+        div.onclick = () => {
+          liveMode = false;
+          btnLive.classList.remove('active');
+          img.src = '/shots/' + encodeURIComponent(previewFile) + '?t=' + Date.now();
+        };
+      }
+      logEl.appendChild(div);
+    }
+  } catch (e) {
+    badge.className = 'badge b-off';
+    badge.textContent = 'OFFLINE';
+  }
+}
+
+setInterval(refreshFrame, 450);
+setInterval(refreshEvents, 750);
+refreshEvents();
+</script>
+</body>
+</html>
+"""
+
+
+def generate_replay_html(out_dir: pathlib.Path, events: list[dict[str, Any]]) -> pathlib.Path:
+    """Generate a self-contained, XSS-safe replay.html inside out_dir with SoM/Diff toggle and assertion stats."""
+    steps: list[dict[str, Any]] = []
+    for i, ev in enumerate(events, 1):
+        shot_name = ev.get("screenshot_name") or (pathlib.Path(ev["screenshot"]).name if ev.get("screenshot") else "")
+        ann_name = ev.get("annotated_name") or (pathlib.Path(ev["annotated"]).name if ev.get("annotated") else "")
+        diff_name = ev.get("diff_name") or (pathlib.Path(ev["diff_png"]).name if ev.get("diff_png") else "")
+        steps.append(
+            {
+                "idx": i,
+                "time": str(ev.get("time", "")),
+                "action": str(ev.get("action", "")),
+                "window_cls": str(ev.get("window_cls", "")),
+                "summary": str(ev.get("summary", "")),
+                "passed": ev.get("passed"),
+                "shot": shot_name if (shot_name and (out_dir / shot_name).is_file()) else "",
+                "annotated": ann_name if (ann_name and (out_dir / ann_name).is_file()) else "",
+                "diff": diff_name if (diff_name and (out_dir / diff_name).is_file()) else "",
+            }
+        )
+
+    shots = [s for s in steps if s["shot"] or s["annotated"] or s["diff"]]
+    if not shots:
+        for i, p in enumerate(sorted(out_dir.glob("*.png")), 1):
+            shots.append(
+                {
+                    "idx": i,
+                    "time": "",
+                    "action": "screenshot",
+                    "window_cls": p.stem,
+                    "summary": p.name,
+                    "passed": None,
+                    "shot": p.name,
+                    "annotated": "",
+                    "diff": "",
+                }
+            )
+
+    pass_count = sum(1 for s in steps if s["passed"] is True)
+    fail_count = sum(1 for s in steps if s["passed"] is False)
+
+    # Escape </script> safely inside embedded JSON
+    steps_json = json.dumps(steps, ensure_ascii=False).replace("</", "<\\/")
+    shots_json = json.dumps(shots, ensure_ascii=False).replace("</", "<\\/")
+    title = html.escape(f"WinGuiAgent Replay — {out_dir.name}")
+
+    doc = f"""<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{title}</title>
+<style>
+  :root {{ color-scheme: dark; --bg: #0b1120; --panel: #111827; --card: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --err: #ef4444; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; font-family: system-ui, Segoe UI, sans-serif; background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh; }}
+  header {{ display: flex; align-items: center; gap: 8px; padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border); font-size: 13px; flex-wrap: wrap; }}
+  .kpi {{ padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }}
+  .k-ok {{ background: #14532d; color: #86efac; }}
+  .k-err {{ background: #7f1d1d; color: #fca5a5; }}
+  button {{ background: #1e293b; color: var(--text); border: 1px solid #475569; border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px; }}
+  button:hover {{ background: #334155; }}
+  button.active {{ background: #0284c7; border-color: #38bdf8; color: #fff; }}
+  .spacer {{ flex: 1; }}
+  main {{ flex: 1; display: grid; grid-template-columns: 1fr 350px; min-height: 0; }}
+  .view {{ display: flex; flex-direction: column; padding: 10px; background: #020617; min-height: 0; }}
+  .imgwrap {{ flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; }}
+  .imgwrap img {{ max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 6px; border: 1px solid var(--border); }}
+  .caption {{ padding: 8px 4px 0; font-size: 13px; color: var(--accent); }}
+  aside {{ border-left: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }}
+  .filters {{ display: flex; gap: 5px; padding: 8px; border-bottom: 1px solid var(--border); }}
+  .timeline {{ flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }}
+  .row {{ padding: 7px 9px; border-radius: 6px; background: var(--card); border: 1px solid #1e293b; font-size: 12px; cursor: pointer; }}
+  .row.active {{ border-color: var(--accent); background: #0c4a6e66; }}
+  .row.pass {{ border-left: 3px solid var(--ok); }}
+  .row.fail {{ border-left: 3px solid var(--err); }}
+  .row .t {{ color: var(--muted); font-size: 11px; }}
+</style>
+</head>
+<body>
+<header>
+  <strong>{title}</strong>
+  <span class="kpi k-ok">PASS: {pass_count}</span>
+  <span class="kpi k-err">FAIL: {fail_count}</span>
+  <button id="prevBtn">&#9664; Anterior</button>
+  <button id="playBtn">&#9654; Play</button>
+  <button id="nextBtn">Proximo &#9654;</button>
+  <span id="counter" style="color:var(--muted)">0 / 0</span>
+  <span class="spacer"></span>
+  <button id="modeRaw" class="active">Original</button>
+  <button id="modeSom">SoM</button>
+  <button id="modeDiff">Diff</button>
+</header>
+<main>
+  <div class="view">
+    <div class="imgwrap"><img id="mainImg" alt="Screenshot" /></div>
+    <div id="caption" class="caption"></div>
+  </div>
+  <aside>
+    <div class="filters">
+      <button id="fAll" class="active">Todos</button>
+      <button id="fAssert">Assercoes</button>
+      <button id="fFail">Falhas</button>
+    </div>
+    <div id="timeline" class="timeline"></div>
+  </aside>
+</main>
+<script>
+const SHOTS = {shots_json};
+const EVENTS = {steps_json};
+let idx = 0;
+let timer = null;
+let viewMode = 'raw';
+let filterMode = 'all';
+
+const img = document.getElementById('mainImg');
+const cap = document.getElementById('caption');
+const ctr = document.getElementById('counter');
+const tl = document.getElementById('timeline');
+const playBtn = document.getElementById('playBtn');
+const modeButtons = {{ raw: document.getElementById('modeRaw'), som: document.getElementById('modeSom'), diff: document.getElementById('modeDiff') }};
+const filterButtons = {{ all: document.getElementById('fAll'), assert: document.getElementById('fAssert'), fail: document.getElementById('fFail') }};
+
+function pickImage(s) {{
+  if (viewMode === 'diff' && s.diff) return s.diff;
+  if (viewMode === 'som' && s.annotated) return s.annotated;
+  return s.diff && viewMode === 'diff' ? s.diff : (s.shot || s.annotated || s.diff || '');
+}}
+
+function setViewMode(m) {{
+  viewMode = m;
+  for (const [k, btn] of Object.entries(modeButtons)) btn.classList.toggle('active', k === m);
+  show(idx);
+}}
+modeButtons.raw.onclick = () => setViewMode('raw');
+modeButtons.som.onclick = () => setViewMode('som');
+modeButtons.diff.onclick = () => setViewMode('diff');
+
+function show(i) {{
+  if (!SHOTS.length) return;
+  idx = Math.max(0, Math.min(SHOTS.length - 1, i));
+  const s = SHOTS[idx];
+  if (s.diff && !s.shot && !s.annotated) viewMode = 'diff';
+  img.src = pickImage(s);
+  const statusTag = s.passed === true ? '[PASS] ' : (s.passed === false ? '[FAIL] ' : '');
+  cap.textContent = `[${{idx + 1}}/${{SHOTS.length}}] ${{statusTag}}${{s.time}} ${{s.action}} — ${{s.summary}}`;
+  ctr.textContent = `${{idx + 1}} / ${{SHOTS.length}}`;
+  modeButtons.som.disabled = !s.annotated;
+  modeButtons.diff.disabled = !s.diff;
+  document.querySelectorAll('.row[data-shot-idx]').forEach(el => {{
+    el.classList.toggle('active', Number(el.dataset.shotIdx) === idx);
+  }});
+}}
+
+function renderTimeline() {{
+  tl.textContent = '';
+  EVENTS.forEach((ev) => {{
+    if (filterMode === 'assert' && ev.passed === null) return;
+    if (filterMode === 'fail' && ev.passed !== false) return;
+    const row = document.createElement('div');
+    row.className = 'row' + (ev.passed === true ? ' pass' : (ev.passed === false ? ' fail' : ''));
+    const myShot = SHOTS.findIndex(x => x.idx === ev.idx);
+    if (myShot >= 0) row.dataset.shotIdx = String(myShot);
+
+    const head = document.createElement('div');
+    head.className = 't';
+    head.textContent = `#${{ev.idx}} · ${{ev.time}} · ${{ev.action}}` + (ev.passed === true ? ' [PASS]' : (ev.passed === false ? ' [FAIL]' : ''));
+    const body = document.createElement('div');
+    body.textContent = ev.summary;
+    row.appendChild(head);
+    row.appendChild(body);
+    if (myShot >= 0) row.onclick = () => show(myShot);
+    tl.appendChild(row);
+  }});
+}}
+
+for (const [k, btn] of Object.entries(filterButtons)) {{
+  btn.onclick = () => {{
+    filterMode = k;
+    for (const [fk, fb] of Object.entries(filterButtons)) fb.classList.toggle('active', fk === k);
+    renderTimeline();
+  }};
+}}
+
+document.getElementById('prevBtn').onclick = () => show(idx - 1);
+document.getElementById('nextBtn').onclick = () => show(idx + 1);
+playBtn.onclick = () => {{
+  if (timer) {{
+    clearInterval(timer);
+    timer = null;
+    playBtn.textContent = '\\u25b6 Play';
+  }} else {{
+    playBtn.textContent = '\\u23f8 Pausar';
+    timer = setInterval(() => {{
+      if (idx + 1 >= SHOTS.length) idx = -1;
+      show(idx + 1);
+    }}, 1200);
+  }}
+}};
+
+document.addEventListener('keydown', (e) => {{
+  if (e.key === 'ArrowLeft') show(idx - 1);
+  if (e.key === 'ArrowRight') show(idx + 1);
+  if (e.key === ' ') {{ e.preventDefault(); playBtn.click(); }}
+}});
+
+renderTimeline();
+show(0);
+</script>
+</body>
+</html>
+"""
+    out_path = out_dir / "replay.html"
+    out_path.write_text(doc, encoding="utf-8")
+    return out_path

@@ -1,0 +1,8 @@
+{
+  "name": "generic-app",
+  "exe_path": "notepad.exe",
+  "args": [],
+  "sandbox": "none",
+  "input_mode": "auto",
+  "ignore_window_classes": []
+}

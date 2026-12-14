@@ -1,0 +1,1251 @@
+# -*- coding: utf-8 -*-
+"""Persistent localhost HTTP daemon and session controller for WinGuiAgent."""
+from __future__ import annotations
+
+import atexit
+from concurrent.futures import Future
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import pathlib
+import queue
+import re
+import signal
+import subprocess
+import threading
+import time
+from typing import Any, Callable
+import urllib.parse
+
+import uiautomation as auto
+
+from win_gui_agent.assertions import evaluate_assertion
+from win_gui_agent.config import AppProfile
+from win_gui_agent.crash import detect_crashes_in_windows, inspect_crashes, inspect_madexcept
+from win_gui_agent.grounding import (
+    click_grounded_element,
+    collect_elements,
+    resolve_element,
+    type_into_grounded_element,
+)
+from win_gui_agent.sandboxes import NoneSandbox, SandboxProvider, create_sandbox
+from win_gui_agent.viewer import LIVE_HTML, generate_replay_html
+from win_gui_agent.vision import (
+    compare_images,
+    compute_frame_diff_ratio,
+    find_template_in_image,
+    find_text_in_ocr,
+    render_annotated_image,
+    run_windows_ocr,
+)
+from win_gui_agent.win32_backend import (
+    capture_composite_frame,
+    capture_placeholder_frame,
+    capture_window_image,
+    capture_window_png,
+    click_at_screen,
+    drag_between_screen,
+    enum_all_windows,
+    find_pids_by_name,
+    get_process_tree_pids,
+    get_visual_rect,
+    hover_at_screen,
+    invoke_menu_item,
+    is_pid_alive,
+    list_menu_items,
+    manage_window,
+    norm_label,
+    scroll_at_screen,
+    select_window,
+    send_key,
+    terminate_process_tree,
+)
+
+
+def _safe_name(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]+", "_", text).strip("_")[:32] or "window"
+
+
+class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+class _UiWorkerThread(threading.Thread):
+    """Single COM-initialized STA thread for all Win32 / UIAutomation calls."""
+
+    def __init__(self) -> None:
+        super().__init__(daemon=True, name="WinGuiWorker")
+        self._tasks: queue.Queue[tuple[Callable[[], Any], Future]] = queue.Queue()
+        self.start()
+
+    def submit(self, fn: Callable[[], Any]) -> Any:
+        fut: Future = Future()
+        self._tasks.put((fn, fut))
+        return fut.result(timeout=200)
+
+    def run(self) -> None:
+        with auto.UIAutomationInitializerInThread():
+            while True:
+                fn, fut = self._tasks.get()
+                try:
+                    fut.set_result(fn())
+                except BaseException as exc:  # noqa: BLE001
+                    fut.set_exception(exc)
+
+
+class GuiSessionController:
+    """Owns the current target process (launched or attached), sandbox, element cache, and visual artifacts."""
+
+    def __init__(self, out_dir: str | pathlib.Path) -> None:
+        self.out_dir = pathlib.Path(out_dir).resolve()
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.worker = _UiWorkerThread()
+        self.sandbox: SandboxProvider | None = None
+        self.proc: subprocess.Popen | None = None
+        self.root_pid: int | None = None
+        self.attached: bool = False
+        self.profile: AppProfile = AppProfile()
+        self._shot_seq = 0
+        self.events: list[dict[str, Any]] = []
+        self._elements_cache: dict[int, list[dict[str, Any]]] = {}
+        self.last_click: dict[str, Any] | None = None
+        self.last_crash_detected = False
+        self.last_mad_except = False
+        self._frame_lock = threading.Lock()
+        self._last_frame_ts = 0.0
+        self._last_frame_key = ""
+        self._last_frame_bytes = b""
+
+    def _record_event(
+        self,
+        action: str,
+        summary: str,
+        window_cls: str = "",
+        snap: dict[str, Any] | None = None,
+        passed: bool | None = None,
+        screenshot: str | None = None,
+        annotated: str | None = None,
+        diff_png: str | None = None,
+    ) -> None:
+        shot_path = screenshot
+        ann_path = annotated
+        if snap and snap.get("windows"):
+            w0 = snap["windows"][0]
+            if not shot_path:
+                shot_path = w0.get("screenshot")
+            if not ann_path:
+                ann_path = w0.get("annotated_screenshot")
+            if not window_cls:
+                window_cls = w0.get("cls", "")
+            self.last_mad_except = bool(snap.get("mad_except_detected", False))
+            self.last_crash_detected = bool(snap.get("crash_detected", False))
+        self.events.append(
+            {
+                "time": time.strftime("%H:%M:%S"),
+                "action": action,
+                "window_cls": window_cls,
+                "summary": summary,
+                "passed": passed,
+                "screenshot": shot_path,
+                "screenshot_name": pathlib.Path(shot_path).name if shot_path else None,
+                "annotated": ann_path,
+                "annotated_name": pathlib.Path(ann_path).name if ann_path else None,
+                "diff_png": diff_png,
+                "diff_name": pathlib.Path(diff_png).name if diff_png else None,
+            }
+        )
+        if len(self.events) > 600:
+            self.events = self.events[-600:]
+
+    def _next_shot_path(self, cls_name: str, suffix: str = "") -> pathlib.Path:
+        self._shot_seq += 1
+        tag = f"_{suffix}" if suffix else ""
+        return self.out_dir / f"{self._shot_seq:03d}_{_safe_name(cls_name)}{tag}.png"
+
+    def _is_target_alive(self) -> bool:
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                return True
+            # Launcher may have spawned child processes that are still running
+            if self.root_pid:
+                tree = get_process_tree_pids(self.root_pid) - {self.root_pid}
+                return any(is_pid_alive(p) for p in tree)
+            return False
+        if self.root_pid is not None:
+            return is_pid_alive(self.root_pid)
+        return False
+
+    def _active_pids(self) -> set[int]:
+        if self.root_pid is None:
+            return set()
+        return get_process_tree_pids(self.root_pid)
+
+    def _require_pids(self) -> set[int]:
+        if self.root_pid is None:
+            raise RuntimeError("Nenhuma sessao ativa. Execute 'start' ou 'attach' primeiro.")
+        if not self._is_target_alive():
+            rc = self.proc.poll() if self.proc else None
+            raise RuntimeError(f"Processo alvo (PID={self.root_pid}) nao esta mais em execucao (rc={rc}).")
+        return self._active_pids()
+
+    def _select_target_window(self, payload: dict[str, Any]) -> dict[str, Any]:
+        pids = self._require_pids()
+        return select_window(
+            pids,
+            hwnd=payload.get("hwnd"),
+            cls=payload.get("window_cls") or payload.get("cls"),
+            title=payload.get("window_title") or payload.get("title"),
+            ignore_classes=self.profile.ignore_window_classes,
+        )
+
+    def _get_or_collect_elements(self, hwnd: int, force_refresh: bool = False) -> list[dict[str, Any]]:
+        if not force_refresh and hwnd in self._elements_cache:
+            return self._elements_cache[hwnd]
+        elements, _, _ = collect_elements(hwnd, max_depth=5, max_nodes=140)
+        self._elements_cache[hwnd] = elements
+        return elements
+
+    def health(self) -> dict[str, Any]:
+        active = self.root_pid if self._is_target_alive() else None
+        srv_prof = getattr(self.sandbox, "server_profile_name", None)
+        return {
+            "ok": True,
+            "active_pid": active,
+            "mode": "attached" if self.attached else ("launched" if active else "idle"),
+            "input_mode": self.profile.input_mode,
+            "sandbox": self.sandbox.kind if self.sandbox else "none",
+            "out_dir": str(self.out_dir),
+            "server_profile": srv_prof,
+            "tmp_dir": str(self.sandbox.tmp_dir) if (self.sandbox and self.sandbox.tmp_dir) else None,
+        }
+
+    def list_windows(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload or {}
+
+        def _do() -> dict[str, Any]:
+            all_desktop = bool(payload.get("all", False)) or (self.root_pid is None)
+            pids = None if all_desktop else self._active_pids()
+            wins = enum_all_windows(pids=pids, include_minimized=bool(payload.get("include_minimized", False)))
+            return {"scope": "desktop" if all_desktop else "session", "count": len(wins), "windows": wins}
+
+        return self.worker.submit(_do)
+
+    def start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            if self.root_pid is not None or self.sandbox is not None:
+                self._cleanup_sync()
+
+            profile_path = payload.get("profile")
+            profile = AppProfile.from_json(profile_path) if profile_path else AppProfile()
+
+            if payload.get("exe_path"):
+                profile.exe_path = str(payload["exe_path"])
+            if payload.get("cwd"):
+                profile.cwd = str(payload["cwd"])
+            if payload.get("input_mode"):
+                profile.input_mode = str(payload["input_mode"])
+            if isinstance(payload.get("env"), dict):
+                profile.env.update({str(k): str(v) for k, v in payload["env"].items()})
+
+            # Sandbox selection (generic default = 'none'; passing source_fdb auto-enables 'firebird_sky')
+            if payload.get("sandbox"):
+                profile.sandbox = str(payload["sandbox"])
+            if payload.get("source_fdb"):
+                profile.sandbox = "firebird_sky"
+                profile.firebird_sky.source_fdb = str(payload["source_fdb"])
+            if payload.get("reg_base_key"):
+                profile.firebird_sky.reg_base_key = str(payload["reg_base_key"])
+            if payload.get("fb_port"):
+                profile.firebird_sky.fb_port = int(payload["fb_port"])
+            if payload.get("xml_name"):
+                profile.firebird_sky.xml_name = str(payload["xml_name"])
+            if payload.get("seed_files"):
+                profile.sandbox = "tempdir"
+                profile.tempdir.seed_files = [str(p) for p in payload["seed_files"]]
+            if payload.get("isolate_appdata"):
+                if profile.sandbox == "none":
+                    profile.sandbox = "tempdir"
+                profile.tempdir.isolate_appdata = True
+
+            if not profile.exe_path:
+                raise ValueError("Parametro 'exe_path' (ou --exe / --profile com exe_path) e obrigatorio.")
+
+            exe_candidate = pathlib.Path(profile.exe_path)
+            if exe_candidate.is_file():
+                exe_str = str(exe_candidate.resolve())
+                default_cwd = str(exe_candidate.resolve().parent)
+            else:
+                # Allow system executables on PATH (e.g. 'notepad.exe', 'calc.exe', 'mspaint.exe')
+                import shutil
+
+                resolved = shutil.which(profile.exe_path)
+                if not resolved:
+                    raise FileNotFoundError(f"Executavel nao encontrado: {profile.exe_path}")
+                exe_str = resolved
+                default_cwd = str(pathlib.Path(resolved).parent)
+
+            self.profile = profile
+            self.sandbox = create_sandbox(profile)
+            sb_info = self.sandbox.prepare()
+
+            extra_args = [str(a) for a in payload.get("extra_args", payload.get("args", []))]
+            cmd = [exe_str, *self.sandbox.launch_args(), *profile.args, *extra_args]
+
+            env = os.environ.copy()
+            env.update(self.sandbox.launch_env())
+            env.update(profile.env)
+
+            cwd = profile.cwd or self.sandbox.launch_cwd() or default_cwd
+            self.proc = subprocess.Popen(cmd, cwd=cwd, env=env)
+            self.root_pid = int(self.proc.pid)
+            self.attached = False
+            self._elements_cache.clear()
+
+            wait_s = float(payload.get("wait_s", 2.0))
+            if wait_s > 0:
+                time.sleep(wait_s)
+
+            snap = self._inspect_sync(
+                capture=bool(payload.get("capture", True)),
+                annotate=bool(payload.get("annotate", True)),
+                grid=bool(payload.get("grid", False)),
+                max_depth=4,
+                max_nodes=100,
+            )
+            self._record_event("start", f"Iniciado {pathlib.Path(exe_str).name} (PID={self.root_pid})", snap=snap)
+            return {
+                "started": True,
+                "pid": self.root_pid,
+                "exe": exe_str,
+                "cmd": cmd,
+                "sandbox": sb_info,
+                **snap,
+            }
+
+        return self.worker.submit(_do)
+
+    def attach(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Attach to an already-running Windows application by PID, process name, window title, or class."""
+
+        def _do() -> dict[str, Any]:
+            if self.root_pid is not None or self.sandbox is not None:
+                self._cleanup_sync()
+
+            target_pid: int | None = None
+            if payload.get("pid"):
+                target_pid = int(payload["pid"])
+                if not is_pid_alive(target_pid):
+                    raise RuntimeError(f"PID {target_pid} nao esta em execucao.")
+            elif payload.get("process_name"):
+                pids = find_pids_by_name(str(payload["process_name"]))
+                if not pids:
+                    raise RuntimeError(f"Nenhum processo encontrado com nome {payload['process_name']!r}.")
+                # Prefer a PID that currently owns a visible window
+                wins = enum_all_windows(pids=set(pids))
+                target_pid = wins[0]["pid"] if wins else pids[0]
+            else:
+                cls = payload.get("window_cls") or payload.get("cls")
+                title = payload.get("window_title") or payload.get("title")
+                if not cls and not title:
+                    raise ValueError("Informe --pid, --process, --cls ou --title para attach.")
+                wins = enum_all_windows()
+                for w in wins:
+                    cls_ok = True if not cls else cls.lower() in w["cls"].lower()
+                    tit_ok = True if not title else title.lower() in w["title"].lower()
+                    if cls_ok and tit_ok:
+                        target_pid = int(w["pid"])
+                        break
+                if target_pid is None:
+                    raise RuntimeError(f"Nenhuma janela aberta encontrada para cls={cls!r}, title={title!r}.")
+
+            self.profile = AppProfile(input_mode=str(payload.get("input_mode", "auto")))
+            self.sandbox = NoneSandbox()
+            self.sandbox.prepare()
+            self.proc = None
+            self.root_pid = target_pid
+            self.attached = True
+            self._elements_cache.clear()
+
+            snap = self._inspect_sync(
+                capture=bool(payload.get("capture", True)),
+                annotate=bool(payload.get("annotate", True)),
+                grid=bool(payload.get("grid", False)),
+                max_depth=4,
+                max_nodes=100,
+            )
+            self._record_event("attach", f"Conectado ao PID={self.root_pid}", snap=snap)
+            return {"attached": True, "pid": self.root_pid, **snap}
+
+        return self.worker.submit(_do)
+
+    def _inspect_sync(
+        self,
+        capture: bool = True,
+        annotate: bool = True,
+        grid: bool = False,
+        grid_step: int = 100,
+        window_cls: str | None = None,
+        window_title: str | None = None,
+        max_depth: int = 5,
+        max_nodes: int = 120,
+        include_raw_trees: bool = True,
+        allow_screen_fallback: bool = False,
+    ) -> dict[str, Any]:
+        pids = self._require_pids()
+        wins = enum_all_windows(pids=pids)
+        crashes = detect_crashes_in_windows(wins)
+        mad_except = any(c["detector"] == "madexcept" for c in crashes)
+
+        results: list[dict[str, Any]] = []
+        for w in wins:
+            if window_cls and window_cls.lower() not in w["cls"].lower():
+                continue
+            if window_title and window_title.lower() not in w["title"].lower():
+                continue
+            entry = dict(w)
+            elements, win32_children, uia_lines = collect_elements(
+                w["hwnd"], max_depth=max_depth, max_nodes=max_nodes
+            )
+            self._elements_cache[w["hwnd"]] = elements
+            entry["elements"] = elements
+            entry["element_count"] = len(elements)
+
+            if capture:
+                shot = self._next_shot_path(w["cls"])
+                ok, strategy, ext, img = capture_window_png(
+                    w["hwnd"], shot, crop_dwm=True, allow_screen_fallback=allow_screen_fallback
+                )
+                entry["screenshot"] = str(shot)
+                entry["capture_ok"] = ok
+                entry["print_window_ok"] = ok  # backward compat
+                entry["capture_strategy"] = strategy
+                entry["rgb_extrema"] = ext
+                if annotate or grid:
+                    ann_path = shot.with_name(shot.stem + "_som.png")
+                    render_annotated_image(
+                        img,
+                        elements if annotate else [],
+                        show_grid=grid,
+                        grid_step=grid_step,
+                        out_path=ann_path,
+                    )
+                    entry["annotated_screenshot"] = str(ann_path)
+
+            if include_raw_trees:
+                entry["win32_children"] = win32_children
+                entry["uia_tree"] = uia_lines
+            results.append(entry)
+
+        return {
+            "pid": self.root_pid,
+            "tracked_pids": sorted(pids),
+            "window_count": len(results),
+            "crash_detected": bool(crashes),
+            "mad_except_detected": mad_except,
+            "crashes": crashes,
+            "windows": results,
+        }
+
+    def inspect(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.worker.submit(
+            lambda: self._inspect_sync(
+                capture=bool(payload.get("capture", True)),
+                annotate=bool(payload.get("annotate", True)),
+                grid=bool(payload.get("grid", False)),
+                grid_step=int(payload.get("grid_step", 100)),
+                window_cls=payload.get("window_cls") or payload.get("cls"),
+                window_title=payload.get("window_title") or payload.get("title"),
+                max_depth=int(payload.get("max_depth", 5)),
+                max_nodes=int(payload.get("max_nodes", 120)),
+                include_raw_trees=bool(payload.get("include_raw_trees", True)),
+                allow_screen_fallback=bool(payload.get("allow_screen_fallback", False)),
+            )
+        )
+
+    def screenshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            fname = payload.get("filename")
+            out = pathlib.Path(fname) if (fname and pathlib.Path(fname).is_absolute()) else (
+                (self.out_dir / fname) if fname else self._next_shot_path(w["cls"], "shot")
+            )
+            ok, strategy, ext, img = capture_window_png(
+                w["hwnd"],
+                out,
+                crop_dwm=bool(payload.get("crop_dwm", True)),
+                allow_screen_fallback=bool(payload.get("allow_screen_fallback", False)),
+            )
+            ann_str = None
+            if payload.get("annotate") or payload.get("grid"):
+                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=True) if payload.get("annotate") else []
+                ann_path = out.with_name(out.stem + "_som.png")
+                render_annotated_image(
+                    img,
+                    elements,
+                    show_grid=bool(payload.get("grid", False)),
+                    grid_step=int(payload.get("grid_step", 100)),
+                    out_path=ann_path,
+                )
+                ann_str = str(ann_path)
+            self._record_event(
+                "screenshot",
+                f"{w['cls']} -> {out.name}",
+                window_cls=w["cls"],
+                screenshot=str(out),
+                annotated=ann_str,
+            )
+            return {
+                "window": w,
+                "screenshot": str(out),
+                "annotated_screenshot": ann_str,
+                "capture_ok": ok,
+                "print_window_ok": ok,
+                "capture_strategy": strategy,
+                "rgb_extrema": ext,
+            }
+
+        return self.worker.submit(_do)
+
+    def click(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            mode = str(payload.get("input_mode") or self.profile.input_mode or "auto")
+            double = bool(payload.get("double", False))
+            right = bool(payload.get("right", False))
+            middle = bool(payload.get("middle", False))
+            eff_click_mode = "foreground" if mode == "foreground" else "background"
+
+            res: dict[str, Any]
+            target_desc: str
+
+            # 1. Visual OCR click (--ocr-text)
+            if payload.get("ocr_text"):
+                q = str(payload["ocr_text"])
+                _, _, img = capture_window_image(w["hwnd"], crop_dwm=True)
+                ocr_res = run_windows_ocr(img, lang=str(payload.get("lang", "auto")))
+                matches = find_text_in_ocr(ocr_res, q)
+                if not matches:
+                    raise RuntimeError(f"Texto OCR {q!r} nao encontrado na janela {w['cls']}.")
+                m = matches[0]
+                vl, vt, _, _ = get_visual_rect(w["hwnd"])
+                sx, sy = vl + m["center_rel"][0], vt + m["center_rel"][1]
+                res = click_at_screen(w["hwnd"], sx, sy, double=double, right=right, middle=middle, input_mode=eff_click_mode)
+                res["ocr_match"] = m
+                target_desc = f"ocr:{q!r}"
+
+            # 2. Visual template image click (--image)
+            elif payload.get("image"):
+                tpl = str(payload["image"])
+                _, _, img = capture_window_image(w["hwnd"], crop_dwm=True)
+                found = find_template_in_image(img, tpl, threshold=float(payload.get("threshold", 0.85)))
+                if not found["found"]:
+                    raise RuntimeError(f"Imagem template {tpl!r} nao encontrada (score={found['best_score']}).")
+                m = found["matches"][0]
+                vl, vt, _, _ = get_visual_rect(w["hwnd"])
+                sx, sy = vl + m["center_rel"][0], vt + m["center_rel"][1]
+                res = click_at_screen(w["hwnd"], sx, sy, double=double, right=right, middle=middle, input_mode=eff_click_mode)
+                res["image_match"] = m
+                target_desc = f"image:{pathlib.Path(tpl).name}"
+
+            # 3. Direct relative coordinate click (--x --y)
+            elif (
+                payload.get("x") is not None
+                and payload.get("y") is not None
+                and payload.get("ref") is None
+                and payload.get("name") is None
+                and payload.get("automation_id") is None
+                and payload.get("child_hwnd") is None
+                and payload.get("child_idx") is None
+            ):
+                vl, vt, _, _ = get_visual_rect(w["hwnd"])
+                sx, sy = vl + int(payload["x"]), vt + int(payload["y"])
+                res = click_at_screen(w["hwnd"], sx, sy, double=double, right=right, middle=middle, input_mode=eff_click_mode)
+                target_desc = f"({payload['x']},{payload['y']})"
+
+            # 4. Grounded element click (--ref / --name / --automation-id / --child-idx / --child-hwnd)
+            else:
+                use_cache = payload.get("ref") is not None and w["hwnd"] in self._elements_cache
+                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=not use_cache)
+                el, how = resolve_element(
+                    elements,
+                    ref=payload.get("ref"),
+                    name=payload.get("name"),
+                    automation_id=payload.get("automation_id"),
+                    control_type=payload.get("control_type"),
+                    child_hwnd=payload.get("child_hwnd"),
+                    child_idx=payload.get("child_idx"),
+                )
+                res = click_grounded_element(
+                    w["hwnd"], el, how, double=double, right=right, middle=middle, input_mode=mode
+                )
+                target_desc = how
+
+            if res.get("screen_xy"):
+                self.last_click = {"screen_xy": res["screen_xy"], "ts": time.time()}
+            wait_after = float(payload.get("wait_after", 0.6))
+            if wait_after > 0:
+                time.sleep(wait_after)
+            out: dict[str, Any] = {"action": "click", "window": w, "detail": res}
+            snap = None
+            if payload.get("capture", True):
+                snap = self._inspect_sync(
+                    capture=True,
+                    annotate=bool(payload.get("annotate", True)),
+                    max_depth=4,
+                    max_nodes=80,
+                    include_raw_trees=False,
+                )
+                out["state"] = snap
+            self._record_event("click", f"{w['cls']} -> {target_desc}", window_cls=w["cls"], snap=snap)
+            return out
+
+        return self.worker.submit(_do)
+
+    def hover(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            mode = str(payload.get("input_mode") or self.profile.input_mode or "background")
+            eff = "foreground" if mode == "foreground" else "background"
+            if payload.get("x") is not None and payload.get("y") is not None:
+                vl, vt, _, _ = get_visual_rect(w["hwnd"])
+                sx, sy = vl + int(payload["x"]), vt + int(payload["y"])
+                desc = f"({payload['x']},{payload['y']})"
+            else:
+                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=payload.get("ref") is None)
+                el, desc = resolve_element(
+                    elements,
+                    ref=payload.get("ref"),
+                    name=payload.get("name"),
+                    automation_id=payload.get("automation_id"),
+                )
+                sx, sy = el["center_screen"]
+            res = hover_at_screen(w["hwnd"], sx, sy, input_mode=eff)
+            wait_after = float(payload.get("wait_after", 0.3))
+            if wait_after > 0:
+                time.sleep(wait_after)
+            out: dict[str, Any] = {"action": "hover", "window": w, "detail": res}
+            snap = None
+            if payload.get("capture", True):
+                snap = self._inspect_sync(capture=True, annotate=False, include_raw_trees=False)
+                out["state"] = snap
+            self._record_event("hover", f"{w['cls']} -> {desc}", window_cls=w["cls"], snap=snap)
+            return out
+
+        return self.worker.submit(_do)
+
+    def drag(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            mode = str(payload.get("input_mode") or self.profile.input_mode or "background")
+            eff = "foreground" if mode == "foreground" else "background"
+            vl, vt, _, _ = get_visual_rect(w["hwnd"])
+
+            if payload.get("from_ref") is not None:
+                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=False)
+                el1, _ = resolve_element(elements, ref=payload["from_ref"])
+                sx1, sy1 = el1["center_screen"]
+            else:
+                sx1, sy1 = vl + int(payload["x1"]), vt + int(payload["y1"])
+
+            if payload.get("to_ref") is not None:
+                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=False)
+                el2, _ = resolve_element(elements, ref=payload["to_ref"])
+                sx2, sy2 = el2["center_screen"]
+            else:
+                sx2, sy2 = vl + int(payload["x2"]), vt + int(payload["y2"])
+
+            res = drag_between_screen(
+                w["hwnd"],
+                sx1,
+                sy1,
+                sx2,
+                sy2,
+                steps=int(payload.get("steps", 12)),
+                duration_s=float(payload.get("duration_s", 0.25)),
+                right=bool(payload.get("right", False)),
+                input_mode=eff,
+            )
+            wait_after = float(payload.get("wait_after", 0.5))
+            if wait_after > 0:
+                time.sleep(wait_after)
+            out: dict[str, Any] = {"action": "drag", "window": w, "detail": res}
+            snap = None
+            if payload.get("capture", True):
+                snap = self._inspect_sync(capture=True, annotate=True, include_raw_trees=False)
+                out["state"] = snap
+            self._record_event("drag", f"{w['cls']} ({sx1},{sy1})->({sx2},{sy2})", window_cls=w["cls"], snap=snap)
+            return out
+
+        return self.worker.submit(_do)
+
+    def scroll(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            mode = str(payload.get("input_mode") or self.profile.input_mode or "background")
+            eff = "foreground" if mode == "foreground" else "background"
+            delta = int(payload.get("delta", -3))
+            horizontal = bool(payload.get("horizontal", False))
+            sx = sy = None
+            if payload.get("x") is not None and payload.get("y") is not None:
+                vl, vt, _, _ = get_visual_rect(w["hwnd"])
+                sx, sy = vl + int(payload["x"]), vt + int(payload["y"])
+            elif payload.get("ref") is not None or payload.get("name"):
+                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=payload.get("ref") is None)
+                el, _ = resolve_element(elements, ref=payload.get("ref"), name=payload.get("name"))
+                sx, sy = el["center_screen"]
+
+            res = scroll_at_screen(w["hwnd"], delta, screen_x=sx, screen_y=sy, horizontal=horizontal, input_mode=eff)
+            wait_after = float(payload.get("wait_after", 0.4))
+            if wait_after > 0:
+                time.sleep(wait_after)
+            out: dict[str, Any] = {"action": "scroll", "window": w, "detail": res}
+            snap = None
+            if payload.get("capture", True):
+                snap = self._inspect_sync(capture=True, annotate=True, include_raw_trees=False)
+                out["state"] = snap
+            self._record_event("scroll", f"{w['cls']} delta={delta} horiz={horizontal}", window_cls=w["cls"], snap=snap)
+            return out
+
+        return self.worker.submit(_do)
+
+    def type_text(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            text = str(payload.get("text", ""))
+            secret = bool(payload.get("secret", False))
+            mode = str(payload.get("mode", "auto"))
+
+            el = None
+            how = ""
+            has_selector = any(
+                payload.get(k) is not None
+                for k in ("ref", "name", "automation_id", "control_type", "child_hwnd", "child_idx")
+            )
+            if has_selector:
+                use_cache = payload.get("ref") is not None and w["hwnd"] in self._elements_cache
+                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=not use_cache)
+                el, how = resolve_element(
+                    elements,
+                    ref=payload.get("ref"),
+                    name=payload.get("name"),
+                    automation_id=payload.get("automation_id"),
+                    control_type=payload.get("control_type"),
+                    child_hwnd=payload.get("child_hwnd"),
+                    child_idx=payload.get("child_idx"),
+                )
+
+            res = type_into_grounded_element(
+                w["hwnd"],
+                text=text,
+                el=el,
+                how=how,
+                x=payload.get("x"),
+                y=payload.get("y"),
+                clear=bool(payload.get("clear", True)),
+                mode=mode,
+                press_enter=bool(payload.get("press_enter", False)),
+            )
+            if res.get("screen_xy"):
+                self.last_click = {"screen_xy": res["screen_xy"], "ts": time.time()}
+            wait_after = float(payload.get("wait_after", 0.4))
+            if wait_after > 0:
+                time.sleep(wait_after)
+            preview = "***" if secret else text
+            out: dict[str, Any] = {
+                "action": "type",
+                "text_preview": preview,
+                "window": w,
+                "detail": res,
+            }
+            snap = None
+            if payload.get("capture", True):
+                snap = self._inspect_sync(capture=True, annotate=True, include_raw_trees=False)
+                out["state"] = snap
+            self._record_event("type", f"{w['cls']} <- {preview!r}", window_cls=w["cls"], snap=snap)
+            return out
+
+        return self.worker.submit(_do)
+
+    def key(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            mode = str(payload.get("input_mode") or self.profile.input_mode or "background")
+            eff = "foreground" if mode == "foreground" else "background"
+            target = w["hwnd"]
+            if payload.get("child_hwnd") is not None:
+                target = int(payload["child_hwnd"])
+            elif payload.get("ref") is not None:
+                elements = self._get_or_collect_elements(w["hwnd"], force_refresh=False)
+                el, _ = resolve_element(elements, ref=payload["ref"])
+                if el.get("hwnd"):
+                    target = int(el["hwnd"])
+            key_name = str(payload.get("key", ""))
+            res = send_key(target, key_name, input_mode=eff)
+            wait_after = float(payload.get("wait_after", 0.5))
+            if wait_after > 0:
+                time.sleep(wait_after)
+            out: dict[str, Any] = {"action": "key", "window": w, "detail": res}
+            snap = None
+            if payload.get("capture", True):
+                snap = self._inspect_sync(capture=True, annotate=True, include_raw_trees=False)
+                out["state"] = snap
+            self._record_event("key", f"{w['cls']} -> {key_name}", window_cls=w["cls"], snap=snap)
+            return out
+
+        return self.worker.submit(_do)
+
+    def menu(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            pids = self._require_pids()
+            action = str(
+                payload.get("menu_action")
+                or payload.get("op")
+                or payload.get("action")
+                or ("invoke" if payload.get("path") else "list")
+            )
+            if action == "list":
+                items = list_menu_items(w["hwnd"])
+                return {"action": "menu_list", "window": w, "items": items}
+            if action == "invoke":
+                path = str(payload.get("path", "")).strip()
+                res = invoke_menu_item(pids, w["hwnd"], path)
+                wait_after = float(payload.get("wait_after", 0.8))
+                if wait_after > 0:
+                    time.sleep(wait_after)
+                out: dict[str, Any] = {"action": "menu_invoke", "window": w, "detail": res}
+                snap = None
+                if payload.get("capture", True):
+                    snap = self._inspect_sync(capture=True, annotate=True, include_raw_trees=False)
+                    out["state"] = snap
+                self._record_event("menu", f"{w['cls']} -> {path}", window_cls=w["cls"], snap=snap)
+                return out
+            raise ValueError(f"Acao de menu desconhecida: {action!r}")
+
+        return self.worker.submit(_do)
+
+    def window(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            w = self._select_target_window(payload)
+            act = str(payload.get("window_action") or payload.get("op") or payload.get("action") or "focus")
+            res = manage_window(
+                w["hwnd"],
+                action=act,
+                x=payload.get("x"),
+                y=payload.get("y"),
+                w=payload.get("w"),
+                h=payload.get("h"),
+            )
+            out: dict[str, Any] = {"action": "window", "window": w, "detail": res}
+            snap = None
+            if payload.get("capture", True) and act not in ("close", "minimize"):
+                snap = self._inspect_sync(capture=True, annotate=True, include_raw_trees=False)
+                out["state"] = snap
+            self._record_event("window", f"{w['cls']} -> {act} {res.get('w')}x{res.get('h')}", window_cls=w["cls"], snap=snap)
+            return out
+
+        return self.worker.submit(_do)
+
+    def ocr(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            if payload.get("image"):
+                res = run_windows_ocr(str(payload["image"]), lang=str(payload.get("lang", "auto")))
+                win_info = None
+            else:
+                w = self._select_target_window(payload)
+                _, _, img = capture_window_image(w["hwnd"], crop_dwm=True)
+                res = run_windows_ocr(img, lang=str(payload.get("lang", "auto")))
+                win_info = w
+            out: dict[str, Any] = {"window": win_info, **res}
+            if payload.get("query"):
+                out["query"] = str(payload["query"])
+                out["matches"] = find_text_in_ocr(res, str(payload["query"]))
+            return out
+
+        return self.worker.submit(_do)
+
+    def find_image(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            tpl = payload.get("template") or payload.get("image")
+            if not tpl:
+                raise ValueError("Parametro 'template' (ou 'image') e obrigatorio.")
+            w = self._select_target_window(payload)
+            _, _, img = capture_window_image(w["hwnd"], crop_dwm=True)
+            res = find_template_in_image(
+                img,
+                str(tpl),
+                threshold=float(payload.get("threshold", 0.85)),
+                max_matches=int(payload.get("max_matches", 5)),
+            )
+            return {"window": w, **res}
+
+        return self.worker.submit(_do)
+
+    def diff(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            baseline = payload.get("baseline")
+            if not baseline:
+                raise ValueError("Parametro 'baseline' e obrigatorio.")
+            if payload.get("current"):
+                cur_source: Any = str(payload["current"])
+                cls_tag = "diff"
+                win_info = None
+            else:
+                w = self._select_target_window(payload)
+                _, _, cur_source = capture_window_image(w["hwnd"], crop_dwm=bool(payload.get("crop_dwm", True)))
+                cls_tag = w["cls"]
+                win_info = w
+            out_path = pathlib.Path(payload["out_path"]) if payload.get("out_path") else self._next_shot_path(cls_tag, "diff")
+            res = compare_images(
+                baseline=str(baseline),
+                current=cur_source,
+                max_diff_ratio=float(payload.get("max_diff_ratio", 0.01)),
+                channel_tolerance=int(payload.get("channel_tolerance", 8)),
+                ignore_rects=payload.get("ignore_rects"),
+                diff_out_path=out_path,
+            )
+            self._record_event(
+                "diff",
+                f"diff={res['diff_ratio'] * 100:.2f}% ({'PASS' if res['passed'] else 'FAIL'})",
+                window_cls=cls_tag,
+                passed=res["passed"],
+                diff_png=res.get("diff_png"),
+            )
+            return {"window": win_info, **res}
+
+        return self.worker.submit(_do)
+
+    def wait(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            cls = payload.get("window_cls") or payload.get("cls")
+            title = payload.get("window_title") or payload.get("title")
+            gone = bool(payload.get("gone", False))
+            stable = bool(payload.get("stable", False))
+            change = bool(payload.get("change", False))
+            control_name = payload.get("control_name")
+            text_target = payload.get("text")
+            timeout_s = float(payload.get("timeout_s", 20.0))
+            poll_s = float(payload.get("poll_s", 0.4))
+            t0 = time.time()
+
+            # Visual stability / visual change modes
+            if stable or change:
+                w = self._select_target_window(payload)
+                _, _, prev_img = capture_window_image(w["hwnd"], crop_dwm=True)
+                threshold = float(payload.get("threshold", 0.003))
+                stable_for = float(payload.get("stable_duration_s", 0.8))
+                stable_since: float | None = None
+                while time.time() - t0 <= timeout_s:
+                    time.sleep(poll_s)
+                    _, _, cur_img = capture_window_image(w["hwnd"], crop_dwm=True)
+                    ratio = compute_frame_diff_ratio(prev_img, cur_img)
+                    if change:
+                        if ratio >= threshold:
+                            snap = self._inspect_sync(capture=bool(payload.get("capture", True)), annotate=True, include_raw_trees=False)
+                            return {"changed": True, "diff_ratio": round(ratio, 5), **snap}
+                    else:
+                        if ratio <= threshold:
+                            if stable_since is None:
+                                stable_since = time.time()
+                            if time.time() - stable_since >= stable_for:
+                                snap = self._inspect_sync(capture=bool(payload.get("capture", True)), annotate=True, include_raw_trees=False)
+                                return {"stable": True, "diff_ratio": round(ratio, 5), **snap}
+                        else:
+                            stable_since = None
+                        prev_img = cur_img
+                raise TimeoutError(f"Timeout ({timeout_s}s) aguardando {'mudanca' if change else 'estabilidade'} visual.")
+
+            # Window/control/text wait loop
+            matched = None
+            while time.time() - t0 <= timeout_s:
+                if not self._is_target_alive():
+                    raise RuntimeError(f"Processo alvo encerrou durante wait (PID={self.root_pid}).")
+                pids = self._active_pids()
+                wins = enum_all_windows(pids=pids)
+                crashes = detect_crashes_in_windows(wins)
+                if crashes and not (cls and cls.lower() == "madexceptwndclass"):
+                    return {"found": False, "crash_detected": True, "mad_except_detected": any(c["detector"] == "madexcept" for c in crashes), "crashes": crashes}
+
+                matching_wins = [
+                    w
+                    for w in wins
+                    if (not cls or cls.lower() in w["cls"].lower())
+                    and (not title or title.lower() in w["title"].lower())
+                ]
+
+                if gone:
+                    if not matching_wins:
+                        return {"gone": True, "elapsed_s": round(time.time() - t0, 2)}
+                    time.sleep(poll_s)
+                    continue
+
+                if control_name or text_target:
+                    needle = norm_label(str(control_name or text_target))
+                    for w in matching_wins:
+                        els, _, _ = collect_elements(w["hwnd"], max_depth=4, max_nodes=120, include_text_labels=True)
+                        if any(needle in norm_label(e.get("name", "")) or needle in norm_label(e.get("text", "")) for e in els):
+                            matched = w
+                            break
+                    if matched:
+                        break
+                elif matching_wins:
+                    matched = matching_wins[0]
+                    break
+
+                time.sleep(poll_s)
+
+            if not matched:
+                wins = enum_all_windows(pids=self._active_pids())
+                raise TimeoutError(
+                    f"Timeout ({timeout_s}s) aguardando cls={cls!r} title={title!r} control={control_name!r} text={text_target!r}. "
+                    f"Abertas: {[(w['cls'], w['title']) for w in wins]}"
+                )
+
+            snap = self._inspect_sync(
+                capture=bool(payload.get("capture", True)),
+                annotate=bool(payload.get("annotate", True)),
+                window_cls=cls,
+                window_title=title,
+                max_depth=4,
+                max_nodes=100,
+            )
+            return {"found": True, "elapsed_s": round(time.time() - t0, 2), **snap}
+
+        return self.worker.submit(_do)
+
+    def assert_state(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            res = evaluate_assertion(self, payload)
+            det = res.get("details") or {}
+            self._record_event(
+                f"assert:{res['kind']}",
+                res["message"],
+                passed=bool(res["passed"]),
+                screenshot=det.get("screenshot"),
+                diff_png=det.get("diff_png"),
+            )
+            return res
+
+        return self.worker.submit(_do)
+
+    def crash_check(self) -> dict[str, Any]:
+        return self.worker.submit(lambda: inspect_crashes(self._require_pids(), self.out_dir))
+
+    def madexcept(self) -> dict[str, Any]:
+        return self.worker.submit(lambda: inspect_madexcept(self._require_pids(), self.out_dir))
+
+    def query(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not self.sandbox:
+            raise RuntimeError("Nenhuma sandbox ativa.")
+        sql = str(payload.get("sql", "")).strip()
+        if not sql:
+            raise ValueError("Parametro 'sql' vazio.")
+        res = self.sandbox.run_query(sql)
+        self._record_event("query", f"SQL rc={res.get('returncode')}: {sql[:90]}")
+        return res
+
+    def live_frame(self, max_w: int = 1080, som: bool = False) -> bytes:
+        with self._frame_lock:
+            now = time.time()
+            key = f"{max_w}:{int(som)}"
+            if self._last_frame_bytes and self._last_frame_key == key and (now - self._last_frame_ts) < 0.18:
+                return self._last_frame_bytes
+
+            def _do() -> bytes:
+                if not self._is_target_alive():
+                    return capture_placeholder_frame("WinGuiAgent: aguardando inicio ou attach...")
+                pids = self._active_pids()
+                overlay = None
+                if som and self._elements_cache:
+                    overlay = [el for els in self._elements_cache.values() for el in els]
+                jpg = capture_composite_frame(pids, max_w=max_w, last_click=self.last_click, overlay_elements=overlay)
+                return jpg if jpg else capture_placeholder_frame(f"PID {self.root_pid} sem janela visivel...")
+
+            frame = self.worker.submit(_do)
+            self._last_frame_bytes = frame
+            self._last_frame_key = key
+            self._last_frame_ts = time.time()
+            return frame
+
+    def events_snapshot(self) -> dict[str, Any]:
+        return {
+            "health": self.health(),
+            "crash_detected": self.last_crash_detected,
+            "mad_except_detected": self.last_mad_except,
+            "last_click": self.last_click,
+            "events": list(self.events),
+        }
+
+    def _cleanup_sync(self, kill_attached: bool = False) -> dict[str, Any]:
+        killed_pids: list[int] = []
+        if self.root_pid is not None and (not self.attached or kill_attached):
+            pids = get_process_tree_pids(self.root_pid)
+            killed_pids = terminate_process_tree(pids)
+            if self.proc is not None:
+                try:
+                    self.proc.wait(timeout=3)
+                except Exception:  # noqa: BLE001
+                    pass
+            elif killed_pids:
+                time.sleep(0.35)
+
+        sb_res: dict[str, Any] = {"kind": "none", "tmp_dir_exists": False, "reg_key_exists": False}
+        if self.sandbox:
+            sb_res = self.sandbox.cleanup()
+
+        res = {
+            "detached": bool(self.attached and not kill_attached),
+            "killed_pid": self.root_pid if killed_pids else None,
+            "killed_pids": killed_pids,
+            **sb_res,
+        }
+        self.proc = None
+        self.root_pid = None
+        self.attached = False
+        self.sandbox = None
+        self._elements_cache.clear()
+        return res
+
+    def stop(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload or {}
+
+        def _do() -> dict[str, Any]:
+            self._record_event("stop", "Sessao encerrada e recursos limpos")
+            res = self._cleanup_sync(kill_attached=bool(payload.get("kill_attached", False)))
+            replay = generate_replay_html(self.out_dir, self.events)
+            res["replay_html"] = str(replay)
+            return res
+
+        return self.worker.submit(_do)
+
+
+def serve(port: int, out_dir: str | pathlib.Path) -> None:
+    controller = GuiSessionController(out_dir=out_dir)
+    atexit.register(controller._cleanup_sync)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, status: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length <= 0:
+                return {}
+            data = self.rfile.read(length).decode("utf-8")
+            return json.loads(data) if data.strip() else {}
+
+        def _send_bytes(self, status: int, content_type: str, data: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path_only = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path_only in ("/", "/index.html"):
+                self._send_bytes(200, "text/html; charset=utf-8", LIVE_HTML.encode("utf-8"))
+                return
+            if path_only == "/health":
+                self._send_json(200, controller.health())
+                return
+            if path_only == "/windows":
+                all_flag = qs.get("all", ["0"])[0] in ("1", "true", "yes")
+                self._send_json(200, controller.list_windows({"all": all_flag}))
+                return
+            if path_only == "/events":
+                self._send_json(200, controller.events_snapshot())
+                return
+            if path_only == "/live.jpg":
+                try:
+                    max_w = int(qs.get("max_w", ["1080"])[0])
+                except ValueError:
+                    max_w = 1080
+                som = qs.get("som", ["0"])[0] in ("1", "true", "yes")
+                self._send_bytes(200, "image/jpeg", controller.live_frame(max_w=max_w, som=som))
+                return
+            if path_only.startswith("/shots/"):
+                fname = pathlib.Path(urllib.parse.unquote(path_only[len("/shots/") :])).name
+                shot_file = controller.out_dir / fname
+                if shot_file.is_file() and shot_file.suffix.lower() in (".png", ".jpg", ".jpeg"):
+                    ctype = "image/png" if shot_file.suffix.lower() == ".png" else "image/jpeg"
+                    self._send_bytes(200, ctype, shot_file.read_bytes())
+                    return
+                self._send_json(404, {"error": f"Screenshot nao encontrado: {fname}"})
+                return
+            self._send_json(404, {"error": f"Unknown GET path: {self.path}"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            try:
+                payload = self._read_json()
+                routes: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+                    "/start": controller.start,
+                    "/attach": controller.attach,
+                    "/windows": controller.list_windows,
+                    "/inspect": controller.inspect,
+                    "/screenshot": controller.screenshot,
+                    "/click": controller.click,
+                    "/hover": controller.hover,
+                    "/drag": controller.drag,
+                    "/scroll": controller.scroll,
+                    "/type": controller.type_text,
+                    "/key": controller.key,
+                    "/menu": controller.menu,
+                    "/window": controller.window,
+                    "/ocr": controller.ocr,
+                    "/find-image": controller.find_image,
+                    "/diff": controller.diff,
+                    "/wait": controller.wait,
+                    "/assert": controller.assert_state,
+                    "/query": controller.query,
+                }
+                if self.path in routes:
+                    self._send_json(200, routes[self.path](payload))
+                    return
+                if self.path == "/crash":
+                    self._send_json(200, controller.crash_check())
+                    return
+                if self.path == "/madexcept":
+                    self._send_json(200, controller.madexcept())
+                    return
+                if self.path == "/stop":
+                    res = controller.stop(payload)
+                    res["shutdown"] = bool(payload.get("shutdown_daemon", False))
+                    self._send_json(200, res)
+                    if payload.get("shutdown_daemon"):
+                        threading.Thread(target=server.shutdown, daemon=True).start()
+                    return
+                self._send_json(404, {"error": f"Unknown POST path: {self.path}"})
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": str(exc), "error_type": type(exc).__name__})
+
+    server = _ReuseThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+    def _sig_handler(_signum, _frame):
+        controller._cleanup_sync()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _sig_handler)
+        except Exception:  # noqa: BLE001
+            pass
+
+    print(json.dumps({"listening": f"http://127.0.0.1:{port}", "out_dir": str(controller.out_dir)}), flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        controller._cleanup_sync()
+        server.server_close()

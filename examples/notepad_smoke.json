@@ -1,0 +1,35 @@
+{
+  "name": "notepad_visual_smoke",
+  "vars": {
+    "SAMPLE_TEXT": "Teste visual automatizado via WinGuiAgent"
+  },
+  "steps": [
+    {
+      "label": "Iniciar Bloco de Notas",
+      "action": "start",
+      "exe_path": "notepad.exe",
+      "wait_s": 1.5
+    },
+    {
+      "label": "Aguardar janela estavel",
+      "action": "wait",
+      "stable": true,
+      "timeout_s": 10
+    },
+    {
+      "label": "Garantir ausencia de crash",
+      "action": "assert",
+      "kind": "no_crash"
+    },
+    {
+      "label": "Capturar tela inicial com grade e SoM",
+      "action": "inspect",
+      "annotate": true,
+      "grid": true
+    },
+    {
+      "label": "Encerrar sessao",
+      "action": "stop"
+    }
+  ]
+}

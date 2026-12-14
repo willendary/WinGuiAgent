@@ -1,0 +1,470 @@
+# -*- coding: utf-8 -*-
+"""Unified Win32 + UIA Element Grounding Registry (Set-of-Mark refs) and Smart Action Dispatcher."""
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import uiautomation as auto
+
+from win_gui_agent.win32_backend import (
+    click_at_screen,
+    get_class_name,
+    get_rect,
+    get_visual_rect,
+    list_child_controls,
+    norm_label,
+    resolve_deepest_child_at_window_point,
+    type_into,
+)
+
+INTERACTIVE_UIA_TYPES = {
+    "ButtonControl",
+    "CheckBoxControl",
+    "ComboBoxControl",
+    "DataItemControl",
+    "DocumentControl",
+    "EditControl",
+    "HeaderItemControl",
+    "HyperlinkControl",
+    "ListItemControl",
+    "MenuItemControl",
+    "RadioButtonControl",
+    "SliderControl",
+    "SpinnerControl",
+    "SplitButtonControl",
+    "TabItemControl",
+    "TreeItemControl",
+}
+
+CONTAINER_UIA_TYPES = {
+    "PaneControl",
+    "GroupControl",
+    "WindowControl",
+    "CustomControl",
+    "ToolBarControl",
+    "TitleBarControl",
+    "MenuBarControl",
+    "TabControl",
+    "ListControl",
+    "TreeControl",
+    "DataGridControl",
+    "TableControl",
+    "ScrollBarControl",
+}
+
+
+def _rect_iou(a: list[int], b: list[int]) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    area_a = max(1, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / float(area_a + area_b - inter)
+
+
+def _safe_uia_value(node: Any) -> str:
+    try:
+        if getattr(node, "IsPassword", False):
+            return "***"
+        vp = node.GetValuePattern()
+        if vp is not None:
+            return str(vp.Value or "")
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def collect_elements(
+    parent_hwnd: int,
+    max_depth: int = 5,
+    max_nodes: int = 120,
+    include_text_labels: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Collect unified, deduplicated elements (Win32 + UIA) with Set-of-Mark refs, plus raw Win32 & UIA dump."""
+    vl, vt, vr, vb = get_visual_rect(parent_hwnd)
+    win_area = max(1, (vr - vl) * (vb - vt))
+
+    win32_children = list_child_controls(parent_hwnd, visible_only=True)
+    win32_by_hwnd = {c["hwnd"]: c for c in win32_children}
+
+    uia_lines: list[str] = []
+    merged: list[dict[str, Any]] = []
+    seen_hwnds: set[int] = set()
+
+    # 1. Walk UIA tree
+    try:
+        root = auto.ControlFromHandle(parent_hwnd)
+
+        def walk(node: Any, depth: int) -> None:
+            if depth > max_depth or len(uia_lines) >= max_nodes:
+                return
+            try:
+                children = node.GetChildren()
+            except Exception:  # noqa: BLE001
+                return
+            for ch in children:
+                if len(uia_lines) >= max_nodes:
+                    return
+                try:
+                    ct = ch.ControlTypeName or ""
+                    nm = (ch.Name or "").strip()
+                    cls = ch.ClassName or ""
+                    aid = (ch.AutomationId or "").strip()
+                    nh = int(ch.NativeWindowHandle or 0)
+                    r = ch.BoundingRectangle
+                    rect = [int(r.left), int(r.top), int(r.right), int(r.bottom)]
+                    aid_part = f" aid={aid!r}" if aid else ""
+                    uia_lines.append(
+                        f"{'  ' * depth}{ct} cls={cls!r}{aid_part} name={nm[:60]!r} "
+                        f"rect=({rect[0]},{rect[1]},{rect[2]},{rect[3]})"
+                    )
+
+                    w = rect[2] - rect[0]
+                    h = rect[3] - rect[1]
+                    if w >= 6 and h >= 6 and not getattr(ch, "IsOffscreen", False):
+                        rel = [rect[0] - vl, rect[1] - vt, rect[2] - vl, rect[3] - vt]
+                        is_interactive = ct in INTERACTIVE_UIA_TYPES
+                        is_label = include_text_labels and ct == "TextControl" and bool(nm)
+                        # Skip gigantic wrapper containers unless they are editable documents
+                        too_big = (w * h) > (win_area * 0.85) and ct not in ("EditControl", "DocumentControl")
+                        if (is_interactive or is_label) and not too_big:
+                            w32 = win32_by_hwnd.get(nh) if nh else None
+                            if nh:
+                                seen_hwnds.add(nh)
+                            val = _safe_uia_value(ch)
+                            text_val = w32["text"] if (w32 and w32.get("text")) else (val or nm)
+                            merged.append(
+                                {
+                                    "source": "win32+uia" if w32 else "uia",
+                                    "hwnd": nh,
+                                    "child_idx": w32["idx"] if w32 else None,
+                                    "control_type": ct,
+                                    "cls": cls or (w32["cls"] if w32 else ""),
+                                    "name": nm or (w32["text"] if w32 else ""),
+                                    "text": text_val,
+                                    "automation_id": aid,
+                                    "enabled": bool(ch.IsEnabled),
+                                    "is_password": bool(getattr(ch, "IsPassword", False) or (w32 and w32.get("is_password"))),
+                                    "rect": rect,
+                                    "rel_rect": rel,
+                                    "center_screen": [(rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2],
+                                    "center_rel": [(rel[0] + rel[2]) // 2, (rel[1] + rel[3]) // 2],
+                                }
+                            )
+                except Exception:  # noqa: BLE001
+                    pass
+                walk(ch, depth + 1)
+
+        walk(root, 0)
+    except Exception as exc:  # noqa: BLE001
+        uia_lines.append(f"UIA error: {exc}")
+
+    # 2. Add Win32 controls not already represented by UIA (critical for Delphi/DevExpress/VCL/legacy Win32)
+    for c in win32_children:
+        if c["hwnd"] in seen_hwnds:
+            continue
+        rect = c["rect"]
+        w, h = rect[2] - rect[0], rect[3] - rect[1]
+        if w < 6 or h < 6:
+            continue
+        cls_l = c["cls"].lower()
+        is_container = any(k in cls_l for k in ("panel", "groupbox", "pagecontrol", "bevel", "frame"))
+        is_huge_wrapper = (w * h) > (win_area * 0.72) and not any(k in cls_l for k in ("edit", "memo", "richedit", "grid", "list"))
+        if (is_container and (w * h) > (win_area * 0.5)) or is_huge_wrapper:
+            continue
+        if any(_rect_iou(rect, m["rect"]) > 0.85 for m in merged):
+            continue
+        rel = [rect[0] - vl, rect[1] - vt, rect[2] - vl, rect[3] - vt]
+        merged.append(
+            {
+                "source": "win32",
+                "hwnd": c["hwnd"],
+                "child_idx": c["idx"],
+                "control_type": _infer_control_type_from_cls(c["cls"]),
+                "cls": c["cls"],
+                "name": c["text"],
+                "text": c["text"],
+                "automation_id": "",
+                "enabled": c["enabled"],
+                "is_password": c.get("is_password", False),
+                "rect": rect,
+                "rel_rect": rel,
+                "center_screen": [(rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2],
+                "center_rel": [(rel[0] + rel[2]) // 2, (rel[1] + rel[3]) // 2],
+            }
+        )
+
+    # 3. Sort visually (top-to-bottom bands of 12px, then left-to-right) and assign 1-based refs
+    merged.sort(key=lambda e: (e["rel_rect"][1] // 12, e["rel_rect"][0]))
+    for idx, el in enumerate(merged, 1):
+        el["ref"] = idx
+
+    return merged, win32_children, uia_lines
+
+
+def _infer_control_type_from_cls(cls: str) -> str:
+    cl = cls.lower()
+    if "button" in cl or "bitbtn" in cl or "speedbutton" in cl:
+        return "ButtonControl"
+    if "combo" in cl:
+        return "ComboBoxControl"
+    if "edit" in cl or "memo" in cl or "richedit" in cl or "maskedit" in cl:
+        return "EditControl"
+    if "check" in cl:
+        return "CheckBoxControl"
+    if "radio" in cl:
+        return "RadioButtonControl"
+    if "tab" in cl:
+        return "TabItemControl"
+    if "list" in cl or "grid" in cl:
+        return "ListControl"
+    if "tree" in cl:
+        return "TreeControl"
+    return "CustomControl"
+
+
+def resolve_element(
+    elements: list[dict[str, Any]],
+    ref: int | None = None,
+    name: str | None = None,
+    automation_id: str | None = None,
+    control_type: str | None = None,
+    child_hwnd: int | None = None,
+    child_idx: int | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Resolve a target element from collected elements by ref, automation_id, hwnd, child_idx, or name."""
+    if ref is not None:
+        for el in elements:
+            if el.get("ref") == int(ref):
+                return el, f"ref:{ref}"
+        raise RuntimeError(f"Elemento ref={ref} nao encontrado (disponiveis: 1..{len(elements)}).")
+
+    if automation_id:
+        aid_l = automation_id.strip().lower()
+        for el in elements:
+            if (el.get("automation_id") or "").lower() == aid_l:
+                return el, f"automation_id:{automation_id}"
+        raise RuntimeError(f"Elemento automation_id={automation_id!r} nao encontrado.")
+
+    if child_hwnd is not None:
+        for el in elements:
+            if el.get("hwnd") == int(child_hwnd):
+                return el, f"child_hwnd:{child_hwnd}"
+        # Synthetic element for explicit raw HWND
+        r = get_rect(int(child_hwnd))
+        return (
+            {
+                "ref": None,
+                "hwnd": int(child_hwnd),
+                "cls": get_class_name(int(child_hwnd)),
+                "name": "",
+                "text": "",
+                "control_type": _infer_control_type_from_cls(get_class_name(int(child_hwnd))),
+                "rect": list(r),
+                "center_screen": [(r[0] + r[2]) // 2, (r[1] + r[3]) // 2],
+            },
+            f"child_hwnd:{child_hwnd}",
+        )
+
+    if child_idx is not None:
+        for el in elements:
+            if el.get("child_idx") == int(child_idx):
+                return el, f"child_idx:{child_idx}"
+        raise RuntimeError(f"Elemento child_idx={child_idx} nao encontrado.")
+
+    if name is not None:
+        needle = norm_label(name)
+        ct_filter = control_type.strip().lower() if control_type else None
+        pool = [
+            e
+            for e in elements
+            if not ct_filter or ct_filter in (e.get("control_type") or "").lower()
+        ]
+        for el in pool:
+            if norm_label(el.get("name", "")) == needle or norm_label(el.get("text", "")) == needle:
+                return el, f"name_exact:{el.get('name') or el.get('text')!r}"
+        for el in pool:
+            if needle in norm_label(el.get("name", "")) or needle in norm_label(el.get("text", "")):
+                return el, f"name_substr:{el.get('name') or el.get('text')!r}"
+        raise RuntimeError(
+            f"Controle name={name!r} (type={control_type!r}) nao encontrado. "
+            f"Exemplos: {[(e.get('ref'), e.get('control_type'), e.get('name')) for e in pool[:15]]}"
+        )
+
+    if control_type:
+        ct_filter = control_type.strip().lower()
+        for el in elements:
+            if ct_filter in (el.get("control_type") or "").lower():
+                return el, f"control_type:{el.get('control_type')}"
+        raise RuntimeError(f"Nenhum controle com control_type={control_type!r} encontrado.")
+
+    raise RuntimeError("Informe --ref, --name, --automation-id, --control-type, --child-idx, --child-hwnd ou --x/--y.")
+
+
+def _find_live_uia_node(parent_hwnd: int, el: dict[str, Any], max_nodes: int = 160) -> Any | None:
+    """Locate live UIA control corresponding to a grounded element."""
+    target_aid = (el.get("automation_id") or "").strip().lower()
+    target_name = norm_label(el.get("name", ""))
+    target_rect = el.get("rect")
+    try:
+        root = auto.ControlFromHandle(parent_hwnd)
+    except Exception:  # noqa: BLE001
+        return None
+    visited = 0
+    found = None
+
+    def walk(node: Any, depth: int) -> None:
+        nonlocal visited, found
+        if depth > 7 or visited >= max_nodes or found is not None:
+            return
+        try:
+            for ch in node.GetChildren():
+                visited += 1
+                if visited >= max_nodes or found is not None:
+                    return
+                if target_aid and (ch.AutomationId or "").strip().lower() == target_aid:
+                    found = ch
+                    return
+                r = ch.BoundingRectangle
+                crect = [int(r.left), int(r.top), int(r.right), int(r.bottom)]
+                if target_rect and _rect_iou(crect, target_rect) > 0.9:
+                    if not target_name or norm_label(ch.Name or "") == target_name:
+                        found = ch
+                        return
+                walk(ch, depth + 1)
+        except Exception:  # noqa: BLE001
+            pass
+
+    walk(root, 0)
+    return found
+
+
+def click_grounded_element(
+    parent_hwnd: int,
+    el: dict[str, Any],
+    how: str,
+    double: bool = False,
+    right: bool = False,
+    middle: bool = False,
+    input_mode: str = "auto",
+) -> dict[str, Any]:
+    """Click a resolved element using UIA patterns when appropriate or Win32/SendInput coordinates."""
+    sx, sy = el["center_screen"]
+    ct = el.get("control_type", "")
+    is_pure_uia = el.get("source") == "uia" or not el.get("hwnd")
+
+    # Prefer UIA patterns for modern UIA-only controls, tabs, checkboxes, menuitems (unless right/double click)
+    if input_mode in ("auto", "uia") and not right and not double and not middle:
+        should_try_uia = (
+            input_mode == "uia"
+            or is_pure_uia
+            or ct in ("TabItemControl", "MenuItemControl", "CheckBoxControl", "RadioButtonControl")
+        )
+        if should_try_uia:
+            node = _find_live_uia_node(parent_hwnd, el)
+            if node is not None:
+                try:
+                    if ct in ("TabItemControl", "RadioButtonControl", "ListItemControl"):
+                        pat = node.GetSelectionItemPattern()
+                        if pat is not None:
+                            pat.Select()
+                            return {"method": f"uia_select({how})", "ref": el.get("ref"), "name": el.get("name"), "screen_xy": [sx, sy]}
+                    if ct == "CheckBoxControl":
+                        pat = node.GetTogglePattern()
+                        if pat is not None:
+                            pat.Toggle()
+                            return {"method": f"uia_toggle({how})", "ref": el.get("ref"), "name": el.get("name"), "screen_xy": [sx, sy]}
+                    if ct in ("MenuItemControl", "ComboBoxControl"):
+                        try:
+                            pat = node.GetExpandCollapsePattern()
+                            if pat is not None:
+                                pat.Expand()
+                                return {"method": f"uia_expand({how})", "ref": el.get("ref"), "name": el.get("name"), "screen_xy": [sx, sy]}
+                        except Exception:  # noqa: BLE001
+                            pass
+                    pat = node.GetInvokePattern()
+                    if pat is not None:
+                        pat.Invoke()
+                        return {"method": f"uia_invoke({how})", "ref": el.get("ref"), "name": el.get("name"), "screen_xy": [sx, sy]}
+                except Exception:  # noqa: BLE001
+                    pass
+
+    eff_mode = "foreground" if input_mode == "foreground" else "background"
+    res = click_at_screen(
+        parent_hwnd,
+        sx,
+        sy,
+        double=double,
+        right=right,
+        middle=middle,
+        input_mode=eff_mode,
+    )
+    res["resolved_by"] = how
+    res["ref"] = el.get("ref")
+    res["name"] = el.get("name")
+    return res
+
+
+def type_into_grounded_element(
+    parent_hwnd: int,
+    text: str,
+    el: dict[str, Any] | None = None,
+    how: str = "",
+    x: int | None = None,
+    y: int | None = None,
+    clear: bool = True,
+    mode: str = "auto",
+    press_enter: bool = False,
+) -> dict[str, Any]:
+    """Type into a grounded element (ref/name/aid/child_idx) or relative (x, y) point."""
+    uia_node = None
+    if el is not None:
+        target_hwnd = int(el.get("hwnd") or 0)
+        sx, sy = el["center_screen"]
+        if not target_hwnd:
+            target_hwnd, _, _, _, _ = resolve_deepest_child_at_window_point(
+                parent_hwnd, el["rel_rect"][0] + (el["rel_rect"][2] - el["rel_rect"][0]) // 2,
+                el["rel_rect"][1] + (el["rel_rect"][3] - el["rel_rect"][1]) // 2,
+            )
+        if mode in ("auto", "uia") and el.get("source") in ("uia", "win32+uia"):
+            uia_node = _find_live_uia_node(parent_hwnd, el)
+        res = type_into(
+            target_hwnd,
+            text=text,
+            clear=clear,
+            mode=mode,
+            press_enter=press_enter,
+            uia_node=uia_node,
+            screen_xy=[sx, sy],
+        )
+        res["resolved_by"] = how
+        res["ref"] = el.get("ref")
+        return res
+
+    if x is not None and y is not None:
+        ch_hwnd, _, _, sx, sy = resolve_deepest_child_at_window_point(parent_hwnd, int(x), int(y))
+        res = type_into(
+            ch_hwnd,
+            text=text,
+            clear=clear,
+            mode=mode,
+            press_enter=press_enter,
+            screen_xy=[sx, sy],
+        )
+        res["resolved_by"] = f"point:({x},{y})"
+        return res
+
+    # Fallback: type into currently active/parent window directly
+    res = type_into(
+        parent_hwnd,
+        text=text,
+        clear=clear,
+        mode=mode,
+        press_enter=press_enter,
+    )
+    res["resolved_by"] = "window"
+    return res
