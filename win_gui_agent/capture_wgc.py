@@ -6,9 +6,11 @@ import atexit
 import json
 import os
 import pathlib
+import queue
 import subprocess
 import tempfile
 import threading
+from typing import Any
 
 from PIL import Image
 
@@ -345,15 +347,36 @@ while ($true) {
 """
 
 
+def _readline_with_timeout(stream: Any, timeout_s: float) -> str:
+    q: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+
+    def _reader() -> None:
+        try:
+            q.put((True, stream.readline()))
+        except BaseException as exc:  # noqa: BLE001
+            q.put((False, exc))
+
+    t = threading.Thread(target=_reader, daemon=True, name="WgaWgcPipeRead")
+    t.start()
+    try:
+        ok, val = q.get(timeout=max(0.1, float(timeout_s)))
+    except queue.Empty as exc:
+        raise TimeoutError(f"WGC GPU worker timed out after {timeout_s:.1f}s.") from exc
+    if not ok:
+        raise val
+    return str(val)
+
+
 class _GpuCaptureWorker:
     """Lazy persistent capture worker supporting genuine occluded D3D11 WGC + DWM fallback."""
 
-    def __init__(self) -> None:
+    def __init__(self, read_timeout_s: float = 8.0) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._script_path: pathlib.Path | None = None
         self.wgc_supported: bool | None = None
         self.true_wgc_available: bool = False
+        self.read_timeout_s = float(read_timeout_s)
 
     def _ensure_started(self) -> subprocess.Popen:
         if self._proc is not None and self._proc.poll() is None:
@@ -374,7 +397,7 @@ class _GpuCaptureWorker:
             bufsize=1,
         )
         assert self._proc.stdout is not None
-        ready = self._proc.stdout.readline()
+        ready = _readline_with_timeout(self._proc.stdout, timeout_s=max(12.0, self.read_timeout_s))
         if not ready or '"ready"' not in ready:
             self.close()
             raise RuntimeError(f"GPU capture worker failed to start: {ready!r}")
@@ -393,7 +416,7 @@ class _GpuCaptureWorker:
                 assert proc.stdin is not None and proc.stdout is not None
                 proc.stdin.write(json.dumps({"hwnd": int(hwnd), "out_path": str(out_p)}) + "\n")
                 proc.stdin.flush()
-                raw = proc.stdout.readline()
+                raw = _readline_with_timeout(proc.stdout, timeout_s=self.read_timeout_s)
                 if not raw:
                     self.close()
                     return "none", None
@@ -403,6 +426,10 @@ class _GpuCaptureWorker:
                 strat = str(res.get("strategy", "wgc_d3d11"))
             with Image.open(out_p) as im:
                 return strat, im.convert("RGB")
+        except TimeoutError:
+            with self._lock:
+                self.close()
+            return "none", None
         except Exception:  # noqa: BLE001
             return "none", None
         finally:

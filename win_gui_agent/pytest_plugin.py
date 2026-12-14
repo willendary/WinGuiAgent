@@ -81,6 +81,15 @@ class GuiTestClient:
     def stop(self, **kwargs: Any) -> dict[str, Any]:
         return self.controller.stop(kwargs)
 
+    def close(self, kill_attached: bool = False) -> dict[str, Any]:
+        return self.controller.close(kill_attached=kill_attached)
+
+    def __enter__(self) -> "GuiTestClient":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
 
 class GuiTestCase(unittest.TestCase):
     """Unittest base class providing a self-cleaning `self.gui` visual test client."""
@@ -92,7 +101,7 @@ class GuiTestCase(unittest.TestCase):
 
     def tearDown(self) -> None:
         try:
-            self.gui.stop()
+            self.gui.close()
         finally:
             self._gui_tmp.cleanup()
         super().tearDown()
@@ -108,6 +117,6 @@ try:
         try:
             yield client
         finally:
-            client.stop()
+            client.close()
 except ImportError:  # pragma: no cover
     pass

@@ -837,7 +837,7 @@ class McpServer:
             }
 
     def shutdown(self) -> None:
-        self.manager.cleanup_all()
+        self.manager.cleanup_all(close_workers=True)
 
 
 def run_mcp_stdio(out_dir: str | pathlib.Path | None = None) -> None:

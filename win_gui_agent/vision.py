@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import pathlib
+import queue
 import subprocess
 import tempfile
 import threading
@@ -710,14 +711,36 @@ while ($true) {
 """
 
 
+def _readline_with_timeout(stream: Any, timeout_s: float) -> str:
+    """Read one line from a pipe stream with a hard wall-clock timeout to avoid deadlocks."""
+    q: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+
+    def _reader() -> None:
+        try:
+            q.put((True, stream.readline()))
+        except BaseException as exc:  # noqa: BLE001
+            q.put((False, exc))
+
+    t = threading.Thread(target=_reader, daemon=True, name="WgaOcrPipeRead")
+    t.start()
+    try:
+        ok, val = q.get(timeout=max(0.1, float(timeout_s)))
+    except queue.Empty as exc:
+        raise TimeoutError(f"WinRT OCR worker timed out after {timeout_s:.1f}s.") from exc
+    if not ok:
+        raise val
+    return str(val)
+
+
 class _PersistentWinRtOcrWorker:
     """Thread-safe persistent PowerShell WinRT OCR worker (keeps assemblies loaded -> ~50ms per frame)."""
 
-    def __init__(self) -> None:
+    def __init__(self, read_timeout_s: float = 15.0) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._script_path: pathlib.Path | None = None
         self._cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self.read_timeout_s = float(read_timeout_s)
 
     def _ensure_started(self) -> subprocess.Popen:
         if self._proc is not None and self._proc.poll() is None:
@@ -738,7 +761,7 @@ class _PersistentWinRtOcrWorker:
             bufsize=1,
         )
         assert self._proc.stdout is not None
-        ready_line = self._proc.stdout.readline()
+        ready_line = _readline_with_timeout(self._proc.stdout, timeout_s=max(10.0, self.read_timeout_s))
         if not ready_line or '"ready"' not in ready_line:
             err = ""
             try:
@@ -764,7 +787,7 @@ class _PersistentWinRtOcrWorker:
                 try:
                     proc.stdin.write(json.dumps({"path": str(img_path), "lang": lang}) + "\n")
                     proc.stdin.flush()
-                    raw = proc.stdout.readline()
+                    raw = _readline_with_timeout(proc.stdout, timeout_s=self.read_timeout_s)
                     if not raw:
                         raise BrokenPipeError("OCR worker closed stdout")
                     data = json.loads(raw)
@@ -788,7 +811,7 @@ class _PersistentWinRtOcrWorker:
                         if len(self._cache) > 32:
                             self._cache.popitem(last=False)
                     return json.loads(json.dumps(result))
-                except (BrokenPipeError, OSError, json.JSONDecodeError):
+                except (BrokenPipeError, OSError, TimeoutError, json.JSONDecodeError):
                     self.close()
                     if attempt == 1:
                         raise
@@ -796,17 +819,19 @@ class _PersistentWinRtOcrWorker:
 
     def close(self) -> None:
         if self._proc is not None:
-            try:
-                if self._proc.stdin:
-                    self._proc.stdin.close()
-            except Exception:  # noqa: BLE001
-                pass
+            for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:  # noqa: BLE001
+                        pass
             try:
                 self._proc.terminate()
                 self._proc.wait(timeout=2)
             except Exception:  # noqa: BLE001
                 try:
                     self._proc.kill()
+                    self._proc.wait(timeout=1)
                 except Exception:  # noqa: BLE001
                     pass
             self._proc = None

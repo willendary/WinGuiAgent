@@ -159,7 +159,10 @@ def run_scenario(
                     break
     finally:
         perf_summary = ctrl.perf.summary()
-        stop_info = ctrl.stop()
+        try:
+            stop_info = ctrl.stop()
+        finally:
+            ctrl.close()
 
     gif_path = None
     if want_gif:

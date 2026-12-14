@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 from concurrent.futures import Future
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -24,7 +25,7 @@ from win_gui_agent.assertions import evaluate_assertion
 from win_gui_agent.audits import run_a11y_audit, run_responsive_audit
 from win_gui_agent.config import AppProfile
 from win_gui_agent.crash import detect_crashes_in_windows, inspect_crashes, inspect_madexcept
-from win_gui_agent.desktop import IsolatedDesktop, get_current_desktop_name
+from win_gui_agent.desktop import IsolatedDesktop, WindowsJobObject, get_current_desktop_name
 from win_gui_agent.diagnostics import PerfTracker, check_uipi_mismatch
 from win_gui_agent.grounding import (
     click_grounded_element,
@@ -91,23 +92,47 @@ class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-class _UiWorkerThread(threading.Thread):
-    """Single COM-initialized STA thread for all Win32 / UIAutomation calls."""
+_WORKER_STOP = object()
 
-    def __init__(self) -> None:
-        super().__init__(daemon=True, name="WinGuiWorker")
-        self._tasks: queue.Queue[tuple[Callable[[], Any], Future]] = queue.Queue()
+
+class _UiWorkerThread(threading.Thread):
+    """Single COM-initialized STA thread for all Win32 / UIAutomation calls with deterministic shutdown."""
+
+    def __init__(self, name: str = "WinGuiWorker") -> None:
+        super().__init__(daemon=True, name=name)
+        self._tasks: queue.Queue[Any] = queue.Queue()
+        self._closed = False
+        self._close_lock = threading.Lock()
         self.start()
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def submit(self, fn: Callable[[], Any]) -> Any:
-        fut: Future = Future()
-        self._tasks.put((fn, fut))
+        with self._close_lock:
+            if self._closed or not self.is_alive():
+                raise RuntimeError("Worker STA da sessao ja foi encerrado.")
+            fut: Future = Future()
+            self._tasks.put((fn, fut))
         return fut.result(timeout=200)
+
+    def close(self, timeout: float = 5.0) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._tasks.put(_WORKER_STOP)
+        if threading.current_thread() is not self and self.is_alive():
+            self.join(timeout=timeout)
 
     def run(self) -> None:
         with auto.UIAutomationInitializerInThread():
             while True:
-                fn, fut = self._tasks.get()
+                item = self._tasks.get()
+                if item is _WORKER_STOP:
+                    break
+                fn, fut = item
                 try:
                     fut.set_result(fn())
                 except BaseException as exc:  # noqa: BLE001
@@ -123,6 +148,7 @@ class GuiSessionController:
         self.worker = _UiWorkerThread()
         self.sandbox: SandboxProvider | None = None
         self.isolated_desktop: IsolatedDesktop | None = None
+        self.job_object: WindowsJobObject | None = None
         self.video_recorder: SessionVideoRecorder | None = None
         self.perf = PerfTracker()
         self.uipi_info: dict[str, Any] = {}
@@ -142,6 +168,7 @@ class GuiSessionController:
         self._last_frame_ts = 0.0
         self._last_frame_key = ""
         self._last_frame_bytes = b""
+        self._closed = False
 
     def _record_event(
         self,
@@ -401,6 +428,15 @@ class GuiSessionController:
                 self.proc = subprocess.Popen(cmd, cwd=cwd, env=env)
                 self.root_pid = int(self.proc.pid)
             self.attached = False
+            if bool(payload.get("use_job_object", True)):
+                try:
+                    job = WindowsJobObject()
+                    if job.assign_pid(self.root_pid):
+                        self.job_object = job
+                    else:
+                        job.close()
+                except Exception:  # noqa: BLE001
+                    self.job_object = None
             self.perf.reset()
             self.uipi_info = check_uipi_mismatch(self.root_pid)
             self._elements_cache.clear()
@@ -1562,6 +1598,13 @@ class GuiSessionController:
             elif killed_pids:
                 time.sleep(0.35)
 
+        if self.job_object is not None:
+            try:
+                self.job_object.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.job_object = None
+
         sb_res: dict[str, Any] = {"kind": "none", "tmp_dir_exists": False, "reg_key_exists": False}
         if self.sandbox:
             sb_res = self.sandbox.cleanup()
@@ -1599,25 +1642,77 @@ class GuiSessionController:
             res["replay_html"] = str(replay)
             return res
 
+        if self.worker.closed:
+            return {"already_closed": True}
         return self.worker.submit(_do)
+
+    def close(self, kill_attached: bool = False) -> dict[str, Any]:
+        """Clean up active target/sandbox AND deterministically shut down the STA worker thread."""
+        if self._closed:
+            return {"closed": True}
+        self._closed = True
+        res: dict[str, Any] = {}
+        try:
+            if not self.worker.closed and self.worker.is_alive():
+                res = self.worker.submit(lambda: self._cleanup_sync(kill_attached=kill_attached))
+            else:
+                res = self._cleanup_sync(kill_attached=kill_attached)
+        finally:
+            self.worker.close()
+        res["worker_closed"] = True
+        return res
+
+    def __enter__(self) -> "GuiSessionController":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
 
 class SessionManager:
     """Manages multiple concurrent named GUI sessions (default='default') inside one daemon or MCP server."""
 
-    def __init__(self, base_out_dir: str | pathlib.Path) -> None:
+    def __init__(self, base_out_dir: str | pathlib.Path, max_sessions: int = 16) -> None:
         self.base_out_dir = pathlib.Path(base_out_dir).resolve()
         self.base_out_dir.mkdir(parents=True, exist_ok=True)
+        self.max_sessions = max(1, int(max_sessions))
         self._lock = threading.Lock()
         self.sessions: dict[str, GuiSessionController] = {"default": GuiSessionController(self.base_out_dir)}
 
-    def get(self, name: str | None = None) -> GuiSessionController:
+    def has(self, name: str | None) -> bool:
         key = (name or "default").strip() or "default"
         with self._lock:
-            if key not in self.sessions:
-                sub = self.base_out_dir / f"session_{_safe_name(key)}"
-                self.sessions[key] = GuiSessionController(sub)
+            return key in self.sessions
+
+    def get(self, name: str | None = None, create: bool = True) -> GuiSessionController:
+        key = (name or "default").strip() or "default"
+        with self._lock:
+            if key in self.sessions:
+                return self.sessions[key]
+            if not create:
+                raise KeyError(f"Sessao nao encontrada: {key!r}")
+            if len(self.sessions) >= self.max_sessions:
+                raise RuntimeError(
+                    f"Limite maximo de sessoes simultaneas ({self.max_sessions}) atingido. Encerre uma sessao antes de abrir outra."
+                )
+            safe = _safe_name(key)
+            if safe != key:
+                safe = f"{safe}_{hashlib.sha1(key.encode('utf-8')).hexdigest()[:6]}"
+            sub = self.base_out_dir / f"session_{safe}"
+            self.sessions[key] = GuiSessionController(sub)
             return self.sessions[key]
+
+    def close_session(self, name: str, kill_attached: bool = False) -> dict[str, Any]:
+        key = (name or "default").strip() or "default"
+        with self._lock:
+            ctrl = self.sessions.get(key)
+            if ctrl is None:
+                raise KeyError(f"Sessao nao encontrada: {key!r}")
+            if key != "default":
+                del self.sessions[key]
+        if key == "default":
+            return ctrl.stop({"kill_attached": kill_attached})
+        return ctrl.close(kill_attached=kill_attached)
 
     def list_sessions(self) -> dict[str, Any]:
         with self._lock:
@@ -1674,12 +1769,17 @@ class SessionManager:
             dry_run=bool(payload.get("dry_run", False)),
         )
 
-    def cleanup_all(self) -> None:
+    def cleanup_all(self, close_workers: bool = False) -> None:
         with self._lock:
             ctrls = list(self.sessions.values())
+            if close_workers:
+                self.sessions.clear()
         for c in ctrls:
             try:
-                c._cleanup_sync()
+                if close_workers:
+                    c.close()
+                else:
+                    c._cleanup_sync()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1845,5 +1945,5 @@ def serve(port: int, out_dir: str | pathlib.Path) -> None:
     try:
         server.serve_forever()
     finally:
-        manager.cleanup_all()
+        manager.cleanup_all(close_workers=True)
         server.server_close()

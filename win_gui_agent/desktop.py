@@ -9,12 +9,16 @@ import subprocess
 import uuid
 from typing import Any
 
-u32 = ctypes.windll.user32
-k32 = ctypes.windll.kernel32
+u32 = ctypes.WinDLL("user32", use_last_error=True)
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 GENERIC_ALL = 0x10000000
 UOI_NAME = 2
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
+PROCESS_TERMINATE = 0x0001
+PROCESS_SET_QUOTA = 0x0100
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+JobObjectExtendedLimitInformation = 9
 
 u32.CreateDesktopW.argtypes = [
     wt.LPCWSTR,
@@ -90,6 +94,96 @@ k32.GetCurrentThreadId.argtypes = []
 k32.GetCurrentThreadId.restype = wt.DWORD
 k32.CloseHandle.argtypes = [wt.HANDLE]
 k32.CloseHandle.restype = wt.BOOL
+k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+k32.OpenProcess.restype = wt.HANDLE
+k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wt.LPCWSTR]
+k32.CreateJobObjectW.restype = wt.HANDLE
+k32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+k32.SetInformationJobObject.restype = wt.BOOL
+k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+k32.AssignProcessToJobObject.restype = wt.BOOL
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", wt.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wt.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wt.DWORD),
+        ("SchedulingClass", wt.DWORD),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class WindowsJobObject:
+    """Windows Job Object with KILL_ON_JOB_CLOSE so launched target trees never leak on crash."""
+
+    def __init__(self) -> None:
+        self.handle: int | None = None
+        h = k32.CreateJobObjectW(None, None)
+        if not h:
+            err = ctypes.get_last_error()
+            raise OSError(f"CreateJobObjectW failed (WinError={err}).")
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = k32.SetInformationJobObject(
+            h, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            k32.CloseHandle(h)
+            raise OSError(f"SetInformationJobObject failed (WinError={err}).")
+        self.handle = int(h)
+
+    def assign_pid(self, pid: int) -> bool:
+        """Assign an existing PID to this job object; returns False cleanly if OS forbids assignment."""
+        if not self.handle or pid <= 0:
+            return False
+        hproc = k32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, int(pid))
+        if not hproc:
+            return False
+        try:
+            return bool(k32.AssignProcessToJobObject(self.handle, hproc))
+        finally:
+            k32.CloseHandle(hproc)
+
+    def close(self) -> bool:
+        if self.handle:
+            ok = bool(k32.CloseHandle(self.handle))
+            self.handle = None
+            return ok
+        return True
+
+    def __enter__(self) -> "WindowsJobObject":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
 
 def get_current_desktop_name() -> str:
