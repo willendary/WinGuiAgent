@@ -65,3 +65,22 @@ return {
 E inclua o novo `kind` no `enum` de `gui_assert` em [mcp_server.py](file:///D:/Dados/Projetos/WinGuiAgent/win_gui_agent/mcp_server.py) para descoberta e validação automática por agentes de IA.
 
 > **Roadmap (Fase 5 — Issue #34):** a descoberta dinâmica via `importlib.metadata.entry_points` (`win_gui_agent.backends`, `.sandboxes`, `.db_adapters`, `.assertions`, `.crash_detectors`) permitirá distribuir plugins em pacotes Python independentes.
+
+---
+
+## 4. Sistema Modular de Plugins v2.0 (`win_gui_agent/plugins/manager.py`)
+
+A plataforma v2.0 introduz um gerenciador formal de plugins (`PluginManager`) com manifesto, controle explícito de permissões (`PluginPermission`), métricas de execução, ativação/desativação dinâmica e **isolamento obrigatório em subprocesso** para plugins não confiáveis.
+
+### Plugins Integrados (Confiáveis)
+1. **`excel_csv`**: leitura, inspeção e exportação segura de planilhas CSV/TSV com validação de raiz de diretório.
+2. **`sqlite_db`**: inspeção somente leitura de bancos SQLite (`list_tables`, `query_readonly`) com bloqueio de DML/DDL (`DELETE`, `DROP`, `UPDATE`, `INSERT`).
+3. **`browser_url`**: parsing e validação de URLs contra allowlist de domínios.
+4. **`ocr_patterns`**: extração estruturada de entidades de texto OCR (e-mails, datas, valores BRL, documentos).
+
+### Isolamento de Plugins Externos (`IsolatedPluginRunner`)
+Plugins externos registrados via `register_untrusted_script(manifest, script_path)` nunca rodam in-process:
+- Executam em subprocesso Python dedicado com comunicação JSON via `stdin`/`stdout`.
+- Recebem ambiente mínimo sanitizado (variáveis sensíveis do host como `WINGUI_AI_API_KEY` são removidas).
+- Aplicam timeout rígido configurável no manifesto (`manifest.timeout_s`).
+

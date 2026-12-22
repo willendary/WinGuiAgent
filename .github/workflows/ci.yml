@@ -41,6 +41,32 @@ jobs:
       - name: Bandit security scan (high/medium)
         run: bandit -r win_gui_agent -ll -q --skip B101,B404,B603,B607
 
+  autonomous-platform-tests:
+    name: Autonomous Platform v2.0 Tests (Ubuntu Py 3.11/3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Bytecode compile check
+        run: python -m compileall -q win_gui_agent tests examples/autonomous_demo.py
+      - name: Run v2.0 Core, AI, Engines, Agents, Memory, Plugins, MCP & Studio tests
+        run: |
+          python -m unittest -v \
+            tests/test_core_and_security_v2.py \
+            tests/test_ai_providers_and_context.py \
+            tests/test_engines_and_agents.py \
+            tests/test_memory_plugins_mcp.py \
+            tests/test_studio_server.py
+      - name: Run end-to-end autonomous demo
+        run: python examples/autonomous_demo.py
+
   windows-tests:
     name: Windows Tests (Py ${{ matrix.python-version }})
     runs-on: windows-latest
@@ -83,6 +109,11 @@ jobs:
             tests/test_vision.py `
             tests/test_lifecycle_resources.py `
             tests/test_daemon_viewer_mcp.py `
+            tests/test_core_and_security_v2.py `
+            tests/test_ai_providers_and_context.py `
+            tests/test_engines_and_agents.py `
+            tests/test_memory_plugins_mcp.py `
+            tests/test_studio_server.py `
             -k "not native_windows_winrt_ocr"
       - name: Upload JUnit results (7-day retention)
         if: always()

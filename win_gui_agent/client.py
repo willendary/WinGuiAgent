@@ -151,6 +151,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output.")
     sp.add_argument("--fast", action="store_true", help="Skip PowerShell WinRT probe for ultra-fast check.")
 
+    sp = sub.add_parser("studio", help="Start WinGuiAgent Autonomous Studio Web UI (Dashboard, Chat, Visual Monitor, Tasks, Settings).")
+    sp.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1).")
+    sp.add_argument("--port", type=int, default=18766, help="HTTP port for Studio Web UI (default 18766).")
+    sp.add_argument("--auth-token", default="", help="Optional Bearer token.")
+
+    sp = sub.add_parser("agent", help="Plan or run a natural-language autonomous task via WinGuiPlatform.")
+    sp.add_argument("goal", help="Natural-language automation goal.")
+    sp.add_argument("--plan-only", action="store_true", help="Generate and print structured TaskPlan without executing.")
+    sp.add_argument("--security-mode", choices=["read_only", "test_sandbox", "interactive", "admin"], default="interactive")
+
     sp = sub.add_parser("preview", help="Open floating non-stealing Picture-in-Picture (PiP) monitor or browser live stream.")
     _add_session_opts(sp)
     sp.add_argument("--fps", type=float, default=4.0, help="Live refresh rate (0.5 - 15 FPS).")
@@ -698,6 +708,27 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
+    if args.cmd == "studio":
+        from win_gui_agent.studio_server import serve_studio
+
+        serve_studio(host=args.host, port=args.port, auth_token=args.auth_token)
+        return 0
+    if args.cmd == "agent":
+        from win_gui_agent.config import WinGuiSettings
+        from win_gui_agent.platform import WinGuiPlatform
+
+        settings = WinGuiSettings.load(cli_overrides={"security_mode": args.security_mode})
+        plat = WinGuiPlatform(settings=settings)
+        try:
+            if args.plan_only:
+                plan = plat.orchestrator.plan_task(args.goal)
+                print(json.dumps(plan.to_dict(), ensure_ascii=False, indent=2))
+                return 0
+            task = plat.orchestrator.start_task(args.goal)
+            print(json.dumps(task.to_dict(), ensure_ascii=False, indent=2))
+            return 0 if str(task.status) == "completed" else 2
+        finally:
+            plat.shutdown()
 
     sess = getattr(args, "session", "default")
     global _ACTIVE_BASE_URL, _ACTIVE_AUTH_TOKEN

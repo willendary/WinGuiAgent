@@ -46,3 +46,22 @@ O **WinGuiAgent** foi projetado para operar em parceria com modelos multimodais 
 | `investigate-failure` | `session`, `symptom` | Fluxo forense para diagnosticar crash, UIPI, elemento ausente ou regressão visual. |
 | `compare-builds` | `old_exe`, `new_exe`, `scenario` | Comparação A/B de duas versões e triagem de regressões visuais/RAM/GDI. |
 | `exploratory-qa` | `exe_path`, `sandbox` | Sessão segura de QA exploratório em sandbox sem ações destrutivas. |
+
+---
+
+## 4. Camada Multi-Provedor de IA e Engenharia de Contexto (v2.0)
+
+O pacote `win_gui_agent.ai` desacopla totalmente a plataforma de qualquer fornecedor específico:
+
+- **Provedores suportados (`win_gui_agent/ai/providers.py`):**
+  - `openai` / `openai_compatible` (OpenAI, DeepSeek, vLLM, LM Studio, Azure OpenAI)
+  - `anthropic` (Claude Messages API)
+  - `gemini` (Google Gemini `generateContent`)
+  - `ollama` (modelos locais via `/api/chat`)
+  - `none` (`NullAIProvider` — modo tradicional/offline determinístico, sem chamadas externas)
+- **Roteamento por Função (`ProviderRouter` + `RoleModelsConfig`):** configure modelos distintos para `planning`, `vision`, `execution` e `validation` via `win-gui-agent.toml`, variáveis de ambiente (`WINGUI_AI_PROVIDER`, `WINGUI_AI_MODEL`, `WINGUI_AI_API_KEY`, `WINGUI_AI_BASE_URL`) ou Studio Settings.
+- **Engenharia de Contexto e Defesa contra Prompt Injection (`ContextEngineer`):**
+  - Toda observação vinda de UI, OCR, diálogos ou documentos é sanitizada via `sanitize_untrusted_observation()` e encapsulada em blocos `<untrusted_ui_observation>`.
+  - Campos de senha (`is_password=True`) são redigidos antes de entrar em qualquer prompt.
+  - Seleção contextual de ferramentas MCP via `McpToolRegistry.select_tools_for_task()` (e parâmetros opcionais `task_goal` / `include_autonomous` em `tools/list`, preservando exatamente as 37 ferramentas padrão quando omitidos).
+

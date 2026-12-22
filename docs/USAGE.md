@@ -326,3 +326,33 @@ Para aplicativos que exigem `SendInput` físico, menus customizados complexos, E
   Verifique os pacotes de idioma WinRT instalados no Windows (`pt-BR`, `en-US`) ou informe `--lang pt-BR` / `--lang en-US`.
 - **Falso positivo no Visual Diff por cursor piscando ou relógio:**
   Use `--auto-mask-dynamic` (detecta e mascara automaticamente áreas que mudam sozinhas) ou `--ignore-rect x1,y1,x2,y2` + `--max-shift 1 --min-ssim 0.98`.
+
+---
+
+## 7. Modo 4 — Plataforma Autônoma v2.0 e Studio Web UI
+
+A evolução v2.0 adiciona a camada autônoma orientada por objetivos em linguagem natural (com suporte multi-provedor de IA e modo tradicional/offline com `provider="none"`), mantendo 100% de compatibilidade com os comandos CLI e as 37 ferramentas MCP legadas.
+
+### Subir a Interface Web Studio (`studio`)
+```powershell
+wga studio --host 127.0.0.1 --port 18766
+```
+Abra `http://127.0.0.1:18766/studio` para acessar:
+- **Dashboard Operacional**: estado do agente, métricas de processo, sessões/aplicações detectadas e alertas de aprovação humana pendente.
+- **Chat de Automação**: envie instruções em linguagem natural, inspecione o plano estruturado validável etapa a etapa e aprove/rejeite operações críticas com token verificável.
+- **Monitor Visual**: preview em tempo real com caixas delimitadoras e árvore de elementos detectados.
+- **Gerenciador de Tarefas**: histórico completo com evidências de verificação e diagnóstico forense de falhas.
+- **Configurações**: provedor de IA, modelos por função, modo de segurança, plugins instalados, memória inteligente e logs de auditoria.
+
+### Executar uma Tarefa Autônoma pela CLI (`agent`)
+```powershell
+# Gerar apenas o plano estruturado sem executar
+wga agent --goal "Abra o Bloco de Notas, escreva 'Resumo Q4' e salve como resumo.txt" --plan-only
+
+# Planejar, executar e validar por evidências
+wga agent --goal "Abra o Bloco de Notas, escreva 'Resumo Q4' e salve como resumo.txt" --json
+
+# Demonstração reproduzível completa (Bloco de Notas + Aprovação Humana + Plugins + Memória)
+python examples/autonomous_demo.py
+```
+

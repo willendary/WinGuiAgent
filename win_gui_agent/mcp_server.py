@@ -22,11 +22,13 @@ from win_gui_agent.errors import InvalidArgumentError, serialize_error
 from win_gui_agent.http_server import create_http_server
 from win_gui_agent.live_pip import build_viewer_urls, open_live_preview
 from win_gui_agent.logging_config import get_logger, log_context
+from win_gui_agent.mcp_registry import AUTONOMOUS_TOOLS, McpToolRegistry
 from win_gui_agent.security import SecurityPolicy
 from win_gui_agent.vision import resize_for_ai_tokens
 from win_gui_agent.win32_backend import terminate_process_tree
 
 _log = get_logger("mcp_server")
+_DEFAULT_REGISTRY = McpToolRegistry()
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -1188,7 +1190,22 @@ class McpServer:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": TOOLS}
+                task_goal = str(params.get("task_goal") or "").strip()
+                include_auto = bool(params.get("include_autonomous", False))
+                if task_goal:
+                    max_tools = int(params.get("max_tools", 12))
+                    result = {
+                        "tools": _DEFAULT_REGISTRY.select_tools_for_task(
+                            task_goal,
+                            all_schemas=TOOLS,
+                            max_tools=max_tools,
+                            include_autonomous=include_auto,
+                        )
+                    }
+                elif include_auto:
+                    result = {"tools": [*TOOLS, *AUTONOMOUS_TOOLS]}
+                else:
+                    result = {"tools": TOOLS}
             elif method == "resources/list":
                 result = {"resources": self._list_resources()}
             elif method == "resources/templates/list":

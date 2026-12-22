@@ -224,6 +224,86 @@ def _parse_bool_env(val: str | None, default: bool) -> bool:
 
 
 @dataclass
+class AIProviderConfig:
+    """Optional AI provider configuration. When provider='none', the platform runs in offline/traditional mode."""
+
+    provider: str = "none"  # "none" | "openai" | "anthropic" | "gemini" | "ollama" | "openai_compatible"
+    model: str = ""
+    api_key: str = ""
+    base_url: str = ""
+    timeout_s: float = 45.0
+    max_tokens: int = 2048
+    temperature: float = 0.1
+    input_cost_per_1m_usd: float = 0.0
+    output_cost_per_1m_usd: float = 0.0
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "api_key_configured": bool(self.api_key),
+            "base_url": self.base_url,
+            "timeout_s": self.timeout_s,
+            "max_tokens": self.max_tokens,
+            "temperature": self.temperature,
+            "input_cost_per_1m_usd": self.input_cost_per_1m_usd,
+            "output_cost_per_1m_usd": self.output_cost_per_1m_usd,
+        }
+
+
+@dataclass
+class RoleModelsConfig:
+    """Optional per-role model overrides (planning, vision, execution, validation). Empty = inherit default."""
+
+    planning_provider: str = ""
+    planning_model: str = ""
+    vision_provider: str = ""
+    vision_model: str = ""
+    execution_provider: str = ""
+    execution_model: str = ""
+    validation_provider: str = ""
+    validation_model: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "planning_provider": self.planning_provider,
+            "planning_model": self.planning_model,
+            "vision_provider": self.vision_provider,
+            "vision_model": self.vision_model,
+            "execution_provider": self.execution_provider,
+            "execution_model": self.execution_model,
+            "validation_provider": self.validation_provider,
+            "validation_model": self.validation_model,
+        }
+
+
+@dataclass
+class MemoryConfig:
+    """Smart memory configuration (short-term working memory + persistent SQLite store)."""
+
+    enabled: bool = True
+    db_path: str = field(default_factory=lambda: str(pathlib.Path(tempfile.gettempdir()) / "win_gui_agent" / "memory.sqlite3"))
+    default_ttl_days: int = 30
+    max_entries_per_app: int = 500
+    require_precondition_match: bool = True
+
+
+@dataclass
+class ExecutionLimitsConfig:
+    """Autonomous execution guardrails: steps, retries, timeouts, loops, tokens, and cost caps."""
+
+    max_steps: int = 40
+    max_retries_per_step: int = 3
+    max_total_retries: int = 12
+    max_duration_s: float = 300.0
+    max_tokens: int = 200_000
+    max_cost_usd: float = 5.0
+    max_identical_actions: int = 3
+    default_step_timeout_s: float = 30.0
+    require_approval_for_critical: bool = True
+
+
+@dataclass
 class WinGuiSettings:
     """Centralized platform settings with clear precedence: CLI > env WINGUI_* > config file > defaults."""
 
@@ -250,6 +330,10 @@ class WinGuiSettings:
     allowed_write_roots: list[str] = field(default_factory=list)
     allowed_executables: list[str] = field(default_factory=list)
     config_source: str = "defaults"
+    ai: AIProviderConfig = field(default_factory=AIProviderConfig)
+    role_models: RoleModelsConfig = field(default_factory=RoleModelsConfig)
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
+    execution_limits: ExecutionLimitsConfig = field(default_factory=ExecutionLimitsConfig)
 
     @classmethod
     def load(
@@ -365,6 +449,54 @@ class WinGuiSettings:
                 x.strip() for x in env_map["WINGUI_ALLOWED_EXECUTABLES"].split(os.pathsep) if x.strip()
             ]
 
+        ai_sec = file_data.get("ai")
+        if isinstance(ai_sec, dict):
+            for k in ("provider", "model", "api_key", "base_url", "timeout_s", "max_tokens", "temperature", "input_cost_per_1m_usd", "output_cost_per_1m_usd"):
+                if k in ai_sec and ai_sec[k] is not None:
+                    setattr(s.ai, k, ai_sec[k])
+        rm_sec = file_data.get("role_models")
+        if isinstance(rm_sec, dict):
+            for k in ("planning_provider", "planning_model", "vision_provider", "vision_model", "execution_provider", "execution_model", "validation_provider", "validation_model"):
+                if k in rm_sec and rm_sec[k] is not None:
+                    setattr(s.role_models, k, str(rm_sec[k]))
+        mem_sec = file_data.get("memory")
+        if isinstance(mem_sec, dict):
+            for k in ("enabled", "db_path", "default_ttl_days", "max_entries_per_app", "require_precondition_match"):
+                if k in mem_sec and mem_sec[k] is not None:
+                    setattr(s.memory, k, mem_sec[k])
+        lim_sec = file_data.get("execution_limits")
+        if isinstance(lim_sec, dict):
+            for k in ("max_steps", "max_retries_per_step", "max_total_retries", "max_duration_s", "max_tokens", "max_cost_usd", "max_identical_actions", "default_step_timeout_s", "require_approval_for_critical"):
+                if k in lim_sec and lim_sec[k] is not None:
+                    setattr(s.execution_limits, k, lim_sec[k])
+
+        if env_map.get("WINGUI_AI_PROVIDER"):
+            s.ai.provider = env_map["WINGUI_AI_PROVIDER"].strip().lower()
+        if env_map.get("WINGUI_AI_MODEL"):
+            s.ai.model = env_map["WINGUI_AI_MODEL"].strip()
+        if env_map.get("WINGUI_AI_API_KEY"):
+            s.ai.api_key = env_map["WINGUI_AI_API_KEY"].strip()
+        if env_map.get("WINGUI_AI_BASE_URL"):
+            s.ai.base_url = env_map["WINGUI_AI_BASE_URL"].strip()
+        if env_map.get("WINGUI_AI_TIMEOUT_S"):
+            s.ai.timeout_s = float(env_map["WINGUI_AI_TIMEOUT_S"])
+        if env_map.get("WINGUI_PLANNING_MODEL"):
+            s.role_models.planning_model = env_map["WINGUI_PLANNING_MODEL"].strip()
+        if env_map.get("WINGUI_VISION_MODEL"):
+            s.role_models.vision_model = env_map["WINGUI_VISION_MODEL"].strip()
+        if env_map.get("WINGUI_EXECUTION_MODEL"):
+            s.role_models.execution_model = env_map["WINGUI_EXECUTION_MODEL"].strip()
+        if env_map.get("WINGUI_VALIDATION_MODEL"):
+            s.role_models.validation_model = env_map["WINGUI_VALIDATION_MODEL"].strip()
+        if env_map.get("WINGUI_MEMORY_DB"):
+            s.memory.db_path = env_map["WINGUI_MEMORY_DB"].strip()
+        if "WINGUI_MEMORY_ENABLED" in env_map:
+            s.memory.enabled = _parse_bool_env(env_map.get("WINGUI_MEMORY_ENABLED"), s.memory.enabled)
+        if env_map.get("WINGUI_MAX_STEPS"):
+            s.execution_limits.max_steps = int(env_map["WINGUI_MAX_STEPS"])
+        if env_map.get("WINGUI_MAX_DURATION_S"):
+            s.execution_limits.max_duration_s = float(env_map["WINGUI_MAX_DURATION_S"])
+
         for key, val in (cli_overrides or {}).items():
             if val is not None and hasattr(s, key):
                 setattr(s, key, val)
@@ -373,4 +505,7 @@ class WinGuiSettings:
         s.max_sessions = max(1, int(s.max_sessions))
         s.max_body_bytes = max(1024, int(s.max_body_bytes))
         s.auto_wait_s = max(0.0, float(s.auto_wait_s))
+        s.ai.timeout_s = max(1.0, float(s.ai.timeout_s))
+        s.ai.max_tokens = max(64, int(s.ai.max_tokens))
+        s.execution_limits.max_steps = max(1, int(s.execution_limits.max_steps))
         return s

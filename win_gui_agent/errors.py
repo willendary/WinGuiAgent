@@ -23,6 +23,12 @@ class ErrorCode(StrEnum):
     CRASH_DETECTED = "CRASH_DETECTED"
     PAYLOAD_TOO_LARGE = "PAYLOAD_TOO_LARGE"
     UNSUPPORTED_MEDIA_TYPE = "UNSUPPORTED_MEDIA_TYPE"
+    TASK_CANCELLED = "TASK_CANCELLED"
+    APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
+    BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
+    PROVIDER_ERROR = "PROVIDER_ERROR"
+    PROMPT_INJECTION_BLOCKED = "PROMPT_INJECTION_BLOCKED"
+    PLUGIN_ERROR = "PLUGIN_ERROR"
 
 
 class WinGuiError(Exception):
@@ -146,6 +152,27 @@ class PayloadTooLargeError(WinGuiError, ValueError):
 class UnsupportedMediaTypeError(WinGuiError, ValueError):
     default_code = ErrorCode.UNSUPPORTED_MEDIA_TYPE
     default_http_status = 415
+
+
+class ApprovalRequiredError(WinGuiError, PermissionError):
+    default_code = ErrorCode.APPROVAL_REQUIRED
+    default_http_status = 403
+
+
+class PromptInjectionError(WinGuiError, PermissionError):
+    default_code = ErrorCode.PROMPT_INJECTION_BLOCKED
+    default_http_status = 403
+
+
+class ProviderError(WinGuiError, RuntimeError):
+    default_code = ErrorCode.PROVIDER_ERROR
+    default_http_status = 502
+    default_retryable = True
+
+
+class PluginError(WinGuiError, RuntimeError):
+    default_code = ErrorCode.PLUGIN_ERROR
+    default_http_status = 500
 
 
 def serialize_error(exc: BaseException) -> tuple[int, dict[str, Any]]:
