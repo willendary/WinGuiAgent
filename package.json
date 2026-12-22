@@ -1,0 +1,12 @@
+{
+  "name": "win-gui-agent-studio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "WinGuiAgent Autonomous Studio Web UI launcher for port 3000",
+  "scripts": {
+    "dev": "python3 -m win_gui_agent.studio_server --host 0.0.0.0 --preview",
+    "start": "python3 -m win_gui_agent.studio_server --host 0.0.0.0 --preview",
+    "build": "python3 -m compileall -q win_gui_agent tests examples/autonomous_demo.py",
+    "lint": "python3 -m compileall -q win_gui_agent"
+  }
+}

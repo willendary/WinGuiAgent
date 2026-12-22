@@ -2,10 +2,14 @@
 """Hardened localhost HTTP server for WinGuiAgent Studio Web UI and Autonomous Platform REST API."""
 from __future__ import annotations
 
+import argparse
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+import pathlib
 import secrets
+import signal
 from typing import Any
 import urllib.parse
 
@@ -39,16 +43,21 @@ def _extract_host(host_header: str) -> str:
     return h.split(":", 1)[0]
 
 
-def _is_origin_allowed(origin: str, port: int) -> bool:
+def _is_origin_allowed(origin: str, port: int, *, host_header: str = "", preview_mode: bool = False) -> bool:
     orig = (origin or "").strip().rstrip("/").lower()
     if not orig:
         return True
     parsed = urllib.parse.urlparse(orig)
     if parsed.scheme not in ("http", "https"):
         return False
-    if (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+    orig_host = (parsed.hostname or "").lower()
+    if preview_mode and host_header:
+        req_host = _extract_host(host_header)
+        if req_host and orig_host == req_host:
+            return True
+    if orig_host not in ("127.0.0.1", "localhost", "::1"):
         return False
-    return parsed.port == int(port)
+    return parsed.port in (int(port), None) if preview_mode else parsed.port == int(port)
 
 
 def create_studio_server(
@@ -58,13 +67,14 @@ def create_studio_server(
     port: int = 18766,
     auth_token: str = "",
     max_body_bytes: int = 1 * 1024 * 1024,
+    preview_mode: bool = False,
 ) -> _StudioHTTPServer:
     """Create a hardened ThreadingHTTPServer serving WinGuiAgent Studio UI and /api/studio/* endpoints."""
     plat = platform or WinGuiPlatform()
     eff_host = (host or "127.0.0.1").strip()
     is_loopback = eff_host.lower() in _LOOPBACK_HOSTS
     eff_token = (auth_token or "").strip()
-    if not is_loopback and not eff_token:
+    if not is_loopback and not eff_token and not preview_mode:
         eff_token = secrets.token_urlsafe(24)
 
     body_limit = max(1024, int(max_body_bytes))
@@ -76,7 +86,8 @@ def create_studio_server(
 
         def _send_sec_headers(self) -> None:
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "DENY")
+            if not preview_mode:
+                self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header(
                 "Content-Security-Policy",
@@ -104,13 +115,18 @@ def create_studio_server(
             self.wfile.write(raw)
 
         def _check_security(self, *, is_mutation: bool) -> None:
-            if is_loopback:
-                host_hdr = self.headers.get("Host", "")
+            host_hdr = self.headers.get("X-Forwarded-Host") or self.headers.get("Host", "")
+            if is_loopback and not preview_mode:
                 if host_hdr and _extract_host(host_hdr) not in _LOOPBACK_HOSTS:
                     raise PolicyDeniedError(f"Host header bloqueado: {host_hdr!r}")
             if is_mutation:
                 origin = self.headers.get("Origin", "")
-                if origin and not _is_origin_allowed(origin, bound_port_box[0]):
+                if origin and not _is_origin_allowed(
+                    origin,
+                    bound_port_box[0],
+                    host_header=host_hdr,
+                    preview_mode=preview_mode,
+                ):
                     raise PolicyDeniedError(f"Origin externo bloqueado (CSRF): {origin!r}")
             if eff_token:
                 auth_hdr = self.headers.get("Authorization", "")
@@ -135,6 +151,34 @@ def create_studio_server(
             if not isinstance(parsed, dict):
                 raise InvalidArgumentError("Payload JSON deve ser um objeto.")
             return parsed
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            try:
+                self._check_security(is_mutation=False)
+                if path in ("/", "/studio"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self._send_sec_headers()
+                    self.end_headers()
+                    return
+                if path == "/health":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self._send_sec_headers()
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self._send_sec_headers()
+                self.end_headers()
+            except Exception as exc:
+                status, _ = serialize_error(exc)
+                self.send_response(status)
+                self._send_sec_headers()
+                self.end_headers()
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
@@ -299,10 +343,35 @@ def serve_studio(
     port: int = 18766,
     auth_token: str = "",
     platform: WinGuiPlatform | None = None,
+    preview_mode: bool = False,
 ) -> None:
     """Start the WinGuiAgent Studio HTTP server blocking until interrupted."""
-    srv = create_studio_server(platform, host=host, port=port, auth_token=auth_token)
+    plat = platform or WinGuiPlatform()
+    if preview_mode:
+        ws = getattr(plat.adapter, "workspace_root", None)
+        if ws is not None:
+            sample = pathlib.Path(ws) / "temporario.txt"
+            if not sample.exists():
+                sample.parent.mkdir(parents=True, exist_ok=True)
+                sample.write_text("Arquivo temporario de demonstracao.\n", encoding="utf-8")
+
+    srv = create_studio_server(
+        plat,
+        host=host,
+        port=port,
+        auth_token=auth_token,
+        preview_mode=preview_mode,
+    )
     actual_port = srv.server_address[1]
+
+    def _handle_term(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_term)
+    except (ValueError, OSError):
+        pass
+
     print(f"WinGuiAgent Studio running at http://{host}:{actual_port}/studio", flush=True)
     try:
         srv.serve_forever()
@@ -311,3 +380,23 @@ def serve_studio(
     finally:
         srv.server_close()
         srv.platform.shutdown()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="WinGuiAgent Autonomous Studio HTTP Server")
+    parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "3000")))
+    parser.add_argument("--auth-token", default=os.environ.get("WINGUI_STUDIO_TOKEN", ""))
+    parser.add_argument("--preview", action="store_true", help="Enable iframe/proxy preview mode")
+    args = parser.parse_args(argv)
+    serve_studio(
+        host=args.host,
+        port=args.port,
+        auth_token=args.auth_token,
+        preview_mode=bool(args.preview or os.environ.get("WINGUI_STUDIO_PREVIEW") == "1"),
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
