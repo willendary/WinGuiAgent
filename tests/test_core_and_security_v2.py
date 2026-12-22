@@ -199,6 +199,23 @@ class TestCoreAndSecurityV2(unittest.TestCase):
             )
         )
 
+    def test_audit_logger_reloads_persisted_jsonl_across_restarts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = pathlib.Path(tmp) / "audit.jsonl"
+            a1 = AuditLogger(log_path=log_file)
+            a1.record("task", "started", task_id="t_1", actor="tester", details={"k": 1})
+            a1.record("security", "checked", task_id="t_1", actor="tester", details={"ok": True})
+            # Append a corrupted line to ensure resilient reload
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write("{corrupted-json-line\n")
+
+            a2 = AuditLogger(log_path=log_file)
+            loaded = a2.query(limit=10)
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(loaded[0]["action"], "started")
+            self.assertEqual(loaded[1]["action"], "checked")
+            self.assertIsInstance(loaded[0]["epoch"], float)
+
 
 if __name__ == "__main__":
     unittest.main()

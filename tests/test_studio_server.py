@@ -162,6 +162,47 @@ class TestStudioServer(unittest.TestCase):
             sec_srv.shutdown()
             sec_srv.server_close()
 
+    def test_v21_events_export_inject_failure_and_cli_agent(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from win_gui_agent.client import main as cli_main
+
+        # Inject unexpected dialog via Studio API and verify ERP task self-heals through it
+        st, inj = self._req("POST", "/api/studio/monitor/inject-failure", {"unexpected_dialog": "Popup bloqueante"})
+        self.assertEqual(st, 200)
+        self.assertTrue(inj["ok"])
+        self.assertTrue(inj["monitor"]["snapshot"]["dialogs"])
+
+        st, erp = self._req(
+            "POST",
+            "/api/studio/run",
+            {"goal": "Criar novo lançamento 'Fatura 901' no ERP Financeiro"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(erp["task"]["status"], "COMPLETED")
+        tid = erp["task"]["task_id"]
+
+        # Export full forensic report JSON
+        st, exported = self._req("GET", f"/api/studio/tasks/{tid}/export")
+        self.assertEqual(st, 200)
+        self.assertEqual(exported["task"]["task_id"], tid)
+        self.assertIn("diagnostics", exported)
+        self.assertIn("audit_events", exported)
+        self.assertIn("bus_events", exported)
+
+        # EventBus feed endpoint
+        st, evs = self._req("GET", "/api/studio/events?limit=25")
+        self.assertEqual(st, 200)
+        self.assertGreater(len(evs["events"]), 0)
+
+        # CLI agent --goal --plan-only works cross-platform without Windows dependencies
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["agent", "--goal", "Criar novo lançamento 'CLI ERP' no ERP", "--plan-only", "--workspace", self._tmp.name])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(len(parsed["steps"]), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

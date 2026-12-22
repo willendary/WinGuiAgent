@@ -183,6 +183,68 @@ class TestMemoryPluginsAndMcp(unittest.TestCase):
         with self.assertRaises(PolicyDeniedError):
             reg.check_and_audit("gui_click", {"name": "OK"}, policy=ro)
 
+    def test_autonomous_mcp_dispatcher_executes_all_7_tools_with_security(self) -> None:
+        from win_gui_agent.config import WinGuiSettings
+        from win_gui_agent.engines.adapter import VirtualDesktopAdapter
+        from win_gui_agent.errors import ApprovalRequiredError
+        from win_gui_agent.mcp_autonomous import AutonomousMcpDispatcher, is_autonomous_tool
+        from win_gui_agent.platform import WinGuiPlatform
+
+        self.assertTrue(is_autonomous_tool("agent_plan"))
+        self.assertFalse(is_autonomous_tool("gui_click"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            settings = WinGuiSettings.load()
+            settings.memory.db_path = str(root / "mcp_mem.sqlite3")
+            adapter = VirtualDesktopAdapter(workspace_root=root / "ws")
+            plat = WinGuiPlatform(settings=settings, adapter=adapter)
+            disp = AutonomousMcpDispatcher(platform=plat)
+            try:
+                plugs = disp.dispatch("plugins_list", {})
+                self.assertGreaterEqual(len(plugs["plugins"]), 4)
+
+                planned = disp.dispatch("agent_plan", {"goal": "Abra o Bloco de Notas e salve nota.txt"})
+                self.assertGreaterEqual(len(planned["plan"]["steps"]), 3)
+
+                ran = disp.dispatch("agent_run", {"goal": "Abra o Bloco de Notas, escreva 'Via MCP' e salve como mcp.txt"})
+                self.assertEqual(ran["task"]["status"], "COMPLETED")
+                tid = ran["task"]["task_id"]
+
+                status = disp.dispatch("agent_status", {"task_id": tid})
+                self.assertEqual(status["task"]["task_id"], tid)
+                self.assertEqual(status["diagnostics"]["task_id"], tid)
+
+                mem_res = disp.dispatch("memory_search", {"query": "Bloco de Notas", "limit": 5})
+                self.assertIn("entries", mem_res)
+
+                # Destructive run awaits approval; AI self-approval must fail, human succeeds
+                target = root / "ws" / "apagar_mcp.txt"
+                target.write_text("temp", encoding="utf-8")
+                crit = disp.dispatch("agent_run", {"goal": f"Excluir arquivo {target}"})
+                self.assertEqual(crit["task"]["status"], "AWAITING_APPROVAL")
+                aid = crit["task"]["approvals"][0]["approval_id"]
+
+                with self.assertRaises(ApprovalRequiredError):
+                    disp.dispatch("agent_approve", {"approval_id": aid, "approved": True, "decided_by": "llm"})
+
+                approved = disp.dispatch("agent_approve", {"approval_id": aid, "approved": True, "decided_by": "qa.human"})
+                self.assertEqual(approved["task"]["status"], "COMPLETED")
+                self.assertFalse(target.exists())
+
+                # Cancel awaiting task via MCP
+                crit2 = disp.dispatch("agent_run", {"goal": "Excluir arquivo outro.txt"})
+                tid2 = crit2["task"]["task_id"]
+                cancelled = disp.dispatch("agent_cancel", {"task_id": tid2, "reason": "Teste MCP"})
+                self.assertTrue(cancelled["ok"])
+
+                # READ_ONLY policy blocks agent_run
+                plat.security_policy = SecurityPolicy.from_mode(SecurityMode.READ_ONLY)
+                with self.assertRaises(PolicyDeniedError):
+                    disp.dispatch("agent_run", {"goal": "Abrir Calculadora"})
+            finally:
+                disp.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

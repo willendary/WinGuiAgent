@@ -22,6 +22,7 @@ from win_gui_agent.errors import InvalidArgumentError, serialize_error
 from win_gui_agent.http_server import create_http_server
 from win_gui_agent.live_pip import build_viewer_urls, open_live_preview
 from win_gui_agent.logging_config import get_logger, log_context
+from win_gui_agent.mcp_autonomous import AutonomousMcpDispatcher, is_autonomous_tool
 from win_gui_agent.mcp_registry import AUTONOMOUS_TOOLS, McpToolRegistry
 from win_gui_agent.security import SecurityPolicy
 from win_gui_agent.vision import resize_for_ai_tokens
@@ -799,6 +800,20 @@ class McpServer:
         self._viewer_thread: threading.Thread | None = None
         self._viewer_base_url: str = ""
         self._pip_pids: set[int] = set()
+        self._autonomous_dispatcher: AutonomousMcpDispatcher | None = None
+
+    def _get_autonomous_dispatcher(self) -> AutonomousMcpDispatcher:
+        if self._autonomous_dispatcher is None:
+            from win_gui_agent.platform import WinGuiPlatform
+
+            plat = WinGuiPlatform(settings=self.settings, windows_controller=self.controller)
+            self._autonomous_dispatcher = AutonomousMcpDispatcher(
+                platform=plat,
+                registry=_DEFAULT_REGISTRY,
+                policy=self.policy,
+            )
+            self._autonomous_dispatcher._owns_platform = True
+        return self._autonomous_dispatcher
 
     def ensure_live_viewer(self, session: str = "default", *, fps: float = 4.0, open_mode: str = "none") -> dict[str, Any]:
         """Lazily start a localhost-only embedded HTTP Live Viewer + MJPEG stream bound to this MCP server."""
@@ -1038,6 +1053,14 @@ class McpServer:
         }
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if is_autonomous_tool(name):
+            with log_context(session_id=str(args.get("session") or "default"), action=f"mcp:{name}"):
+                res = self._get_autonomous_dispatcher().dispatch(name, args)
+            return {
+                "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
+                "isError": False,
+            }
+
         tool_def = _TOOLS_BY_NAME.get(name)
         if tool_def is None:
             raise InvalidArgumentError(f"Unknown MCP tool: {name}", details={"tool": name})
@@ -1259,6 +1282,12 @@ class McpServer:
             }
 
     def shutdown(self) -> None:
+        if self._autonomous_dispatcher is not None:
+            try:
+                self._autonomous_dispatcher.shutdown()
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("mcp_autonomous_shutdown_failed", extra={"data": {"error": str(exc)}})
+            self._autonomous_dispatcher = None
         self._stop_live_viewer()
         self.manager.cleanup_all(close_workers=True)
 

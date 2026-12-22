@@ -36,6 +36,7 @@ all = [
 win-gui-agent = "win_gui_agent.client:main"
 wga = "win_gui_agent.client:main"
 win-gui-agent-mcp = "win_gui_agent.mcp_server:main"
+win-gui-agent-studio = "win_gui_agent.studio_server:main"
 
 [project.entry-points.pytest11]
 win-gui-agent = "win_gui_agent.pytest_plugin"

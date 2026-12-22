@@ -25,6 +25,25 @@ class AuditLogger:
         self.log_path: pathlib.Path | None = pathlib.Path(log_path).resolve() if log_path else None
         if self.log_path is not None:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._load_existing()
+
+    def _load_existing(self) -> None:
+        if self.log_path is None or not self.log_path.is_file():
+            return
+        try:
+            with self.log_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for raw_line in fh:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        parsed = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(parsed, dict):
+                        self._entries.append(parsed)
+        except OSError as exc:
+            _log.warning("audit_log_reload_failed", extra={"data": {"error": str(exc)}})
 
     def record(
         self,

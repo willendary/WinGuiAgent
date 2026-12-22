@@ -208,6 +208,58 @@ class ReasoningEngine:
             )
             return TaskPlan(goal=goal, target_app="system", steps=steps, planner_source="deterministic")
 
+        # Scenario 2b: ERP Financeiro multi-step workflow (open/focus -> Novo Lancamento -> Descricao -> OK)
+        if any(kw in low for kw in ("erp", "lancamento", "lançamento")) and not any(
+            kw in low for kw in ("bloco de notas", "notepad")
+        ):
+            desc_match = re.search(r"[\"']([^\"']{2,})[\"']", goal)
+            desc_text = desc_match.group(1) if desc_match else "Lancamento financeiro automatizado"
+            steps = [
+                PlanStep(
+                    step_id="step_1",
+                    title="Abrir ou ativar o ERP Financeiro",
+                    action="open_app",
+                    parameters={"app": "erp_financeiro"},
+                    preconditions=[{"check": "desktop_ready"}],
+                    expected_result="Janela do ERP Financeiro disponivel e responsiva.",
+                    validation_criteria=[
+                        {"kind": "window_title_contains", "value": "ERP"},
+                        {"kind": "window_responsive"},
+                    ],
+                ),
+                PlanStep(
+                    step_id="step_2",
+                    title="Abrir formulario Novo Lancamento",
+                    action="click",
+                    parameters={"name": "Novo Lancamento", "automation_id": "BtnNewEntry", "control_type": "Button"},
+                    depends_on=["step_1"],
+                    preconditions=[{"check": "window_open", "app": "erp"}],
+                    expected_result="Dialogo 'Novo Lancamento' aberto.",
+                    validation_criteria=[{"kind": "dialog_open", "value": "Novo Lancamento"}],
+                ),
+                PlanStep(
+                    step_id="step_3",
+                    title="Preencher descricao do lancamento",
+                    action="type_text",
+                    parameters={"name": "Descricao", "automation_id": "EntryDesc", "text": desc_text, "clear_first": True},
+                    depends_on=["step_2"],
+                    preconditions=[{"check": "element_available", "name": "Descricao"}],
+                    expected_result="Campo Descricao preenchido com o texto informado.",
+                    validation_criteria=[{"kind": "field_contains", "value": desc_text[:32]}],
+                ),
+                PlanStep(
+                    step_id="step_4",
+                    title="Confirmar novo lancamento (OK)",
+                    action="click",
+                    parameters={"name": "OK", "automation_id": "DialogOk", "control_type": "Button"},
+                    depends_on=["step_3"],
+                    preconditions=[{"check": "element_available", "name": "OK"}],
+                    expected_result="Dialogo de lancamento confirmado e fechado.",
+                    validation_criteria=[{"kind": "dialog_closed"}],
+                ),
+            ]
+            return TaskPlan(goal=goal, target_app="erp_financeiro.exe", steps=steps, planner_source="deterministic")
+
         # Scenario 3: Notepad report creation & real disk save
         if any(kw in low for kw in ("bloco de notas", "notepad", "relatorio", "relatório", "escreva", "write")):
             fname = _extract_quoted_or_path(goal, "relatorio.txt")

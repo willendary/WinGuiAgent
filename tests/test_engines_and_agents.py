@@ -162,6 +162,27 @@ class TestEnginesAndAgents(unittest.TestCase):
             finally:
                 plat.shutdown()
 
+    def test_preconditions_evaluation_per_task_token_delta_and_erp_workflow(self) -> None:
+        from win_gui_agent.core.contracts import TokenUsage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plat, _adapter, _ws = self._make_platform(tmp)
+            try:
+                # Seed cumulative usage before task 1 to confirm per-task isolation
+                plat.provider_router.record_usage(TokenUsage(prompt_tokens=100, completion_tokens=50, total_tokens=150, estimated_cost_usd=0.001))
+
+                task = plat.orchestrator.start_task("Criar novo lançamento 'Fechamento Trimestral Q4' no ERP Financeiro")
+                self.assertEqual(task.status, TaskStatus.COMPLETED)
+                self.assertIsNotNone(task.plan)
+                assert task.plan is not None
+                self.assertEqual(len(task.plan.steps), 4)
+                self.assertEqual(task.token_usage.total_tokens, 0)
+                pre_ev = [e for a in task.actions for e in a.evidences if e.kind == "precondition"]
+                self.assertGreaterEqual(len(pre_ev), 3)
+                self.assertTrue(all(a.preconditions_met for a in task.actions))
+            finally:
+                plat.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

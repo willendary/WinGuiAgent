@@ -351,6 +351,7 @@ STUDIO_HTML: str = r"""<!DOCTYPE html>
           <div class="row" style="margin-top: 12px;">
             <span style="font-size:12px;color:var(--ink-muted);">Exemplos rápidos:</span>
             <button class="btn btn-sm example-btn" type="button" data-goal="Abra o Bloco de Notas, escreva 'Relatorio operacional Q4 concluido com sucesso' e salve como relatorio_q4.txt">Bloco de Notas + Salvar</button>
+            <button class="btn btn-sm example-btn" type="button" data-goal="Criar novo lançamento 'Fechamento Trimestral Q4' no ERP Financeiro">ERP Financeiro (Lançamento)</button>
             <button class="btn btn-sm example-btn" type="button" data-goal="Excluir arquivo temporario.txt">Ação Crítica (Aprovação Humana)</button>
             <button class="btn btn-sm example-btn" type="button" data-goal="Abrir Calculadora e pressionar Sete">Calculadora</button>
           </div>
@@ -384,6 +385,7 @@ STUDIO_HTML: str = r"""<!DOCTYPE html>
             <div class="row">
               <button class="btn btn-sm" type="button" id="btn-spawn-notepad">Abrir Bloco de Notas</button>
               <button class="btn btn-sm" type="button" id="btn-spawn-calc">Abrir Calculadora</button>
+              <button class="btn btn-sm btn-danger" type="button" id="btn-inject-dialog" style="display:none;">Simular Diálogo Inesperado</button>
             </div>
           </div>
         </div>
@@ -441,7 +443,10 @@ STUDIO_HTML: str = r"""<!DOCTYPE html>
               <h2 class="card-title" id="td-title">Detalhes da Tarefa</h2>
               <p class="card-sub" id="td-sub">Clique em uma linha acima para inspecionar evidências e diagnóstico.</p>
             </div>
-            <button class="btn btn-sm btn-danger" type="button" id="btn-td-cancel" style="display:none;">Cancelar</button>
+            <div class="row">
+              <button class="btn btn-sm" type="button" id="btn-td-export" style="display:none;">Exportar JSON</button>
+              <button class="btn btn-sm btn-danger" type="button" id="btn-td-cancel" style="display:none;">Cancelar</button>
+            </div>
           </div>
           <div id="td-body"><div class="empty-state">Nenhuma tarefa selecionada.</div></div>
         </div>
@@ -759,7 +764,7 @@ STUDIO_HTML: str = r"""<!DOCTYPE html>
     } else {
       recent.slice(0, 8).forEach((t) => {
         const tr = mk("tr", { class: "clickable" });
-        tr.appendChild(mk("td", null, (t.request || t.goal || "").slice(0, 64)));
+        tr.appendChild(mk("td", null, (t.request || "").slice(0, 64)));
         tr.appendChild(mk("td", { class: statusClass(t.status) }, String(t.status || "").toUpperCase()));
         const sc = (t.plan && t.plan.steps) ? t.plan.steps.length : 0;
         tr.appendChild(mk("td", { class: "mono" }, String(sc)));
@@ -890,6 +895,7 @@ STUDIO_HTML: str = r"""<!DOCTYPE html>
     const snap = m.snapshot || {};
     $("mon-win-meta").textContent = (snap.app_name || "—") + " · " + (snap.window_title || "—") + (snap.is_responding !== false ? " (Responsiva)" : " (Não responsiva)");
     $("mon-hash").textContent = "hash:" + (snap.state_hash || "—");
+    $("btn-inject-dialog").style.display = (m.backend === "virtual_sandbox") ? "inline-flex" : "none";
 
     // Parse sanitized server SVG safely via DOMParser (image/svg+xml)
     const stage = $("mon-svg-stage");
@@ -942,7 +948,7 @@ STUDIO_HTML: str = r"""<!DOCTYPE html>
     tasks.forEach((t) => {
       const tr = mk("tr", { class: "clickable" });
       tr.appendChild(mk("td", { class: "mono", style: "font-size:12px;" }, t.task_id));
-      tr.appendChild(mk("td", null, (t.request || t.goal || "").slice(0, 72)));
+      tr.appendChild(mk("td", null, (t.request || "").slice(0, 72)));
       tr.appendChild(mk("td", { class: statusClass(t.status) }, String(t.status || "").toUpperCase()));
       tr.appendChild(mk("td", { class: "mono" }, (t.duration_s || 0) + "s"));
       tr.appendChild(mk("td", { class: "mono" }, String((t.actions || []).length)));
@@ -964,6 +970,7 @@ STUDIO_HTML: str = r"""<!DOCTYPE html>
     const diag = await api("/api/studio/tasks/" + encodeURIComponent(taskId) + "/diagnose");
     $("td-title").textContent = "Tarefa " + t.task_id + " — " + String(t.status || "").toUpperCase();
     $("td-sub").textContent = (t.request || "") + " (" + (t.summary || "") + ")";
+    $("btn-td-export").style.display = "inline-flex";
     const cancelBtn = $("btn-td-cancel");
     cancelBtn.style.display = ["running", "awaiting_approval", "planning"].includes(String(t.status || "").toLowerCase()) ? "inline-flex" : "none";
 
@@ -973,7 +980,7 @@ STUDIO_HTML: str = r"""<!DOCTYPE html>
     if (diag && diag.root_cause && diag.failure_category && diag.failure_category !== "none") {
       const box = mk("div", { class: "alert-box", style: "margin-bottom:14px;" });
       box.appendChild(mk("strong", null, "Diagnóstico Forense (" + diag.failure_category + "): " + diag.root_cause));
-      const recs = Array.isArray(diag.recommendations) ? diag.recommendations.join(" ") : (diag.recommendation || "—");
+      const recs = Array.isArray(diag.recommendations) && diag.recommendations.length ? diag.recommendations.join(" ") : "—";
       box.appendChild(mk("div", null, "Recomendação: " + recs));
       body.appendChild(box);
     }
@@ -1086,13 +1093,13 @@ STUDIO_HTML: str = r"""<!DOCTYPE html>
     } else {
       logs.forEach((ev) => {
         const tr = mk("tr");
-        const tsVal = ev.ts || ev.timestamp;
-        const dt = tsVal ? new Date(tsVal * 1000).toLocaleTimeString() : "—";
-        const stVal = String(ev.status || ev.level || "ok");
+        const dtObj = typeof ev.epoch === "number" ? new Date(ev.epoch * 1000) : (ev.ts ? new Date(ev.ts) : null);
+        const dt = (dtObj && !Number.isNaN(dtObj.getTime())) ? dtObj.toLocaleTimeString() : "—";
+        const stVal = String(ev.status || "ok");
         tr.appendChild(mk("td", { class: "mono", style: "font-size:11px;" }, dt));
         tr.appendChild(mk("td", { class: statusClass(stVal) }, stVal.toUpperCase()));
         tr.appendChild(mk("td", { class: "mono", style: "font-size:12px;" }, ev.actor || "—"));
-        const evtName = ev.category ? (ev.category + "." + (ev.action || "")) : (ev.event || "—");
+        const evtName = ev.category ? (ev.category + "." + (ev.action || "")) : (ev.action || "—");
         tr.appendChild(mk("td", { class: "mono", style: "font-size:12px;" }, evtName));
         tr.appendChild(mk("td", { class: "mono", style: "font-size:11px;color:var(--ink-secondary);" }, JSON.stringify(ev.details || {}).slice(0, 140)));
         at.appendChild(tr);
@@ -1167,8 +1174,35 @@ STUDIO_HTML: str = r"""<!DOCTYPE html>
       await loadMonitor(r.session_id);
     } catch (err) { showToast("Erro: " + err.message); }
   });
+  $("btn-inject-dialog").addEventListener("click", async () => {
+    try {
+      const sid = $("mon-session-select").value || undefined;
+      await api("/api/studio/monitor/inject-failure", {
+        method: "POST",
+        body: { session_id: sid, unexpected_dialog: "Atualizacao de sistema disponivel" }
+      });
+      showToast("Diálogo inesperado injetado no sandbox para teste de autorrecuperação.");
+      await loadMonitor(sid);
+    } catch (err) { showToast("Erro: " + err.message); }
+  });
 
   $("btn-tasks-refresh").addEventListener("click", loadTasks);
+  $("btn-td-export").addEventListener("click", async () => {
+    if (!selectedTaskId) return;
+    try {
+      const report = await api("/api/studio/tasks/" + encodeURIComponent(selectedTaskId) + "/export");
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = selectedTaskId + "_report.json";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast("Relatório forense exportado: " + selectedTaskId + "_report.json");
+    } catch (err) { showToast("Erro ao exportar: " + err.message); }
+  });
   $("btn-td-cancel").addEventListener("click", async () => {
     if (!selectedTaskId) return;
     try {

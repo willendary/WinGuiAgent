@@ -29,3 +29,8 @@ artifacts/
 Thumbs.db
 Desktop.ini
 *.log
+
+# Browser verification & local databases
+.playwright-cli/
+*.sqlite3
+node_modules/

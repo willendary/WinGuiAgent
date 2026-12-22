@@ -94,12 +94,20 @@ def create_studio_server(
                 "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;",
             )
 
-        def _send_json(self, status: int, body: dict[str, Any]) -> None:
+        def _send_json(
+            self,
+            status: int,
+            body: dict[str, Any],
+            *,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             raw = json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(raw)))
+            for hk, hv in (extra_headers or {}).items():
+                self.send_header(hk, hv)
             self._send_sec_headers()
             self.end_headers()
             self.wfile.write(raw)
@@ -208,6 +216,25 @@ def create_studio_server(
                     tid = urllib.parse.unquote(path[len("/api/studio/tasks/") : -len("/diagnose")]).strip("/")
                     self._send_json(200, plat.orchestrator.diagnose_task(tid))
                     return
+                if path.startswith("/api/studio/tasks/") and path.endswith("/export"):
+                    tid = urllib.parse.unquote(path[len("/api/studio/tasks/") : -len("/export")]).strip("/")
+                    task = plat.orchestrator.get_task(tid)
+                    if task is None:
+                        self._send_json(404, {"error": f"Tarefa nao encontrada: {tid}"})
+                        return
+                    safe_tid = "".join(ch for ch in tid if ch.isalnum() or ch in ("-", "_")) or "task"
+                    report = {
+                        "task": task.to_dict(),
+                        "diagnostics": plat.orchestrator.diagnose_task(tid),
+                        "audit_events": plat.audit_logger.query(limit=200, task_id=tid),
+                        "bus_events": plat.event_bus.recent(limit=200, correlation_id=task.correlation_id),
+                    }
+                    self._send_json(
+                        200,
+                        report,
+                        extra_headers={"Content-Disposition": f'attachment; filename="{safe_tid}_report.json"'},
+                    )
+                    return
                 if path.startswith("/api/studio/tasks/"):
                     tid = urllib.parse.unquote(path[len("/api/studio/tasks/") :]).strip("/")
                     task = plat.orchestrator.get_task(tid)
@@ -234,6 +261,21 @@ def create_studio_server(
                 if path == "/api/studio/audit":
                     limit = int(qs.get("limit", ["50"])[0])
                     self._send_json(200, {"events": plat.audit_logger.query(limit=limit)})
+                    return
+                if path == "/api/studio/events":
+                    limit = int(qs.get("limit", ["50"])[0])
+                    topic_prefix = qs.get("topic_prefix", [""])[0]
+                    correlation_id = qs.get("correlation_id", [""])[0]
+                    self._send_json(
+                        200,
+                        {
+                            "events": plat.event_bus.recent(
+                                limit=limit,
+                                topic_prefix=topic_prefix,
+                                correlation_id=correlation_id,
+                            )
+                        },
+                    )
                     return
                 if path == "/health":
                     self._send_json(200, {"ok": True, "backend": plat.adapter.backend_name, "status": plat.core.status()})
@@ -302,6 +344,31 @@ def create_studio_server(
                     self._send_json(200, {"ok": True, **res})
                     return
 
+                if path == "/api/studio/monitor/inject-failure":
+                    if not hasattr(plat.adapter, "inject_failure_state"):
+                        raise InvalidArgumentError("Injecao de falhas disponivel apenas no modo virtual_sandbox.")
+                    sid = body.get("session_id") or None
+                    rename_raw = body.get("rename_element")
+                    rename_pair: tuple[str, str] | None = None
+                    if isinstance(rename_raw, (list, tuple)) and len(rename_raw) == 2:
+                        rename_pair = (str(rename_raw[0]), str(rename_raw[1]))
+                    plat.adapter.inject_failure_state(
+                        sid,
+                        responsive=body.get("responsive") if "responsive" in body else None,
+                        unexpected_dialog=body.get("unexpected_dialog") if "unexpected_dialog" in body else None,
+                        rename_element=rename_pair,
+                        lose_focus=bool(body.get("lose_focus", False)),
+                    )
+                    plat.perception.invalidate_cache()
+                    plat.audit_logger.record(
+                        "sandbox",
+                        "inject_failure",
+                        actor="studio_user",
+                        details={"session_id": sid or "active", "unexpected_dialog": body.get("unexpected_dialog")},
+                    )
+                    self._send_json(200, {"ok": True, "monitor": plat.get_monitor_data(sid)})
+                    return
+
                 if path == "/api/studio/settings":
                     updated = plat.update_settings(body)
                     self._send_json(200, {"ok": True, "settings": updated})
@@ -343,10 +410,11 @@ def serve_studio(
     port: int = 18766,
     auth_token: str = "",
     platform: WinGuiPlatform | None = None,
+    workspace_dir: str | pathlib.Path | None = None,
     preview_mode: bool = False,
 ) -> None:
     """Start the WinGuiAgent Studio HTTP server blocking until interrupted."""
-    plat = platform or WinGuiPlatform()
+    plat = platform or WinGuiPlatform(workspace_root=workspace_dir)
     if preview_mode:
         ws = getattr(plat.adapter, "workspace_root", None)
         if ws is not None:
@@ -387,12 +455,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "3000")))
     parser.add_argument("--auth-token", default=os.environ.get("WINGUI_STUDIO_TOKEN", ""))
+    parser.add_argument("--workspace", default=os.environ.get("WINGUI_WORKSPACE", ""), help="Workspace directory")
     parser.add_argument("--preview", action="store_true", help="Enable iframe/proxy preview mode")
     args = parser.parse_args(argv)
     serve_studio(
         host=args.host,
         port=args.port,
         auth_token=args.auth_token,
+        workspace_dir=args.workspace or None,
         preview_mode=bool(args.preview or os.environ.get("WINGUI_STUDIO_PREVIEW") == "1"),
     )
     return 0

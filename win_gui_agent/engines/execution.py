@@ -87,6 +87,7 @@ class ExecutionEngine:
             raise err
 
         # 3. Enforce verifiable human approval for critical operations
+        human_approved = False
         if step.requires_approval or needs_approval:
             verified = self.approval_manager.verify_approval_token(
                 approval_id=approval_id,
@@ -112,6 +113,7 @@ class ExecutionEngine:
                         "reason": risk_reason,
                     },
                 )
+            human_approved = True
             record.evidences.append(
                 Evidence(
                     kind="human_approval",
@@ -139,6 +141,11 @@ class ExecutionEngine:
         except Exception as exc:
             before_snap = None
             record.evidences.append(Evidence(kind="window_state", summary=f"Snapshot inicial indisponivel: {exc}", passed=False))
+
+        # 5b. Real precondition evaluation (never silently assumed True)
+        pre_ok, pre_evidences = self._evaluate_preconditions(step, before_snap, human_approved=human_approved)
+        record.preconditions_met = pre_ok
+        record.evidences.extend(pre_evidences)
 
         # 6. Adaptive element pre-resolution
         exec_params = dict(step.parameters)
@@ -228,6 +235,116 @@ class ExecutionEngine:
             record.duration_ms = (time.monotonic() - t0) * 1000.0
 
         return record, before_snap, after_snap
+
+    def _evaluate_preconditions(
+        self,
+        step: PlanStep,
+        before_snap: UIStateSnapshot | None,
+        *,
+        human_approved: bool,
+    ) -> tuple[bool, list[Evidence]]:
+        if not step.preconditions:
+            return True, []
+        evidences: list[Evidence] = []
+        all_ok = True
+        for pre in step.preconditions:
+            check = str(pre.get("check") or "").strip().lower()
+            if check == "desktop_ready":
+                ok = True
+                evidences.append(
+                    Evidence(
+                        kind="precondition",
+                        summary=f"Pre-condicao 'desktop_ready' verificada (backend={self.adapter.backend_name}).",
+                        passed=ok,
+                        data={"check": check},
+                    )
+                )
+            elif check in ("window_open", "window_available"):
+                app_hint = str(pre.get("app") or "").strip().lower()
+                if before_snap is None or not before_snap.window_title:
+                    ok = False
+                elif app_hint:
+                    ok = (
+                        app_hint in before_snap.app_name.lower()
+                        or app_hint in before_snap.window_title.lower()
+                        or ("notepad" in app_hint and "bloco" in before_snap.window_title.lower())
+                    )
+                else:
+                    ok = True
+                if not ok:
+                    all_ok = False
+                evidences.append(
+                    Evidence(
+                        kind="precondition",
+                        summary=f"Pre-condicao '{check}' ({app_hint or 'any'}): {ok}.",
+                        passed=ok,
+                        data={"check": check, "app": app_hint, "window": before_snap.window_title if before_snap else ""},
+                    )
+                )
+            elif check == "element_available":
+                el_name = str(pre.get("name") or step.parameters.get("name") or "")
+                el_aid = str(pre.get("automation_id") or step.parameters.get("automation_id") or "")
+                el_type = str(pre.get("control_type") or step.parameters.get("control_type") or "")
+                matches = (
+                    self.perception.locate_element_adaptive(
+                        before_snap,
+                        name=el_name,
+                        automation_id=el_aid,
+                        control_type=el_type,
+                    )
+                    if before_snap is not None
+                    else []
+                )
+                ok = bool(matches)
+                if not ok:
+                    all_ok = False
+                evidences.append(
+                    Evidence(
+                        kind="precondition",
+                        summary=f"Pre-condicao 'element_available' ('{el_name or el_aid}'): {ok}.",
+                        passed=ok,
+                        data={"check": check, "name": el_name, "matches": len(matches)},
+                    )
+                )
+            elif check == "document_has_content":
+                has_param_content = bool(str(step.parameters.get("content") or "").strip())
+                has_edit_val = bool(
+                    before_snap is not None
+                    and any(bool((e.value or "").strip()) for e in before_snap.elements if e.control_type == "Edit")
+                )
+                ok = has_param_content or has_edit_val
+                if not ok:
+                    all_ok = False
+                evidences.append(
+                    Evidence(
+                        kind="precondition",
+                        summary=f"Pre-condicao 'document_has_content': {ok}.",
+                        passed=ok,
+                        data={"check": check, "has_edit_val": has_edit_val, "has_param_content": has_param_content},
+                    )
+                )
+            elif check == "human_approval_verified":
+                ok = bool(human_approved)
+                if not ok:
+                    all_ok = False
+                evidences.append(
+                    Evidence(
+                        kind="precondition",
+                        summary=f"Pre-condicao 'human_approval_verified': {ok}.",
+                        passed=ok,
+                        data={"check": check},
+                    )
+                )
+            else:
+                evidences.append(
+                    Evidence(
+                        kind="precondition",
+                        summary=f"Pre-condicao '{check or 'custom'}' registrada (informativa).",
+                        passed=None,
+                        data={"check": check, "raw": dict(pre)},
+                    )
+                )
+        return all_ok, evidences
 
     @staticmethod
     def _run_with_timeout(

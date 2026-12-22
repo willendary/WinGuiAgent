@@ -32,13 +32,17 @@ from win_gui_agent.core.contracts import (
     TaskExecutionRecord,
     TaskPlan,
     TaskStatus,
+    TokenUsage,
     VerificationResult,
     VerificationStatus,
 )
 from win_gui_agent.core.events import EventBus
 from win_gui_agent.core.observability import AuditLogger, TaskTracer, diagnose_task_failure
 from win_gui_agent.errors import ApprovalRequiredError, PolicyDeniedError
+from win_gui_agent.logging_config import get_logger
 from win_gui_agent.memory.store import SmartMemoryStore
+
+_log = get_logger("agents.orchestrator")
 
 
 class OrchestratorAgent(BaseAgent):
@@ -83,6 +87,7 @@ class OrchestratorAgent(BaseAgent):
         self._budgets: dict[str, ExecutionBudget] = {}
         self._step_sessions: dict[str, str | None] = {}
         self._approved_tokens: dict[tuple[str, str], tuple[str, str]] = {}
+        self._usage_baselines: dict[str, TokenUsage] = {}
 
     def _new_budget(self) -> ExecutionBudget:
         return ExecutionBudget(
@@ -105,7 +110,8 @@ class OrchestratorAgent(BaseAgent):
         try:
             snap = self.vision.observe(session_id, force_refresh=True)
             self.security.inspect_snapshot_for_injection(snap)
-        except Exception:
+        except Exception as exc:
+            _log.warning("plan_task_observe_failed", extra={"data": {"error": str(exc), "session_id": session_id}})
             snap = None
         return self.planning.create_plan(
             goal,
@@ -139,11 +145,18 @@ class OrchestratorAgent(BaseAgent):
         )
         cs = cancel_source or CancellationSource()
         budget = self._new_budget()
+        base_usage = self.provider_router.total_usage
         with self._lock:
             self._tasks[task.task_id] = task
             self._cancel_sources[task.task_id] = cs
             self._budgets[task.task_id] = budget
             self._step_sessions[task.task_id] = session_id
+            self._usage_baselines[task.task_id] = TokenUsage(
+                prompt_tokens=base_usage.prompt_tokens,
+                completion_tokens=base_usage.completion_tokens,
+                total_tokens=base_usage.total_tokens,
+                estimated_cost_usd=base_usage.estimated_cost_usd,
+            )
 
         self.emit("task.started", {"task_id": task.task_id, "goal": goal}, correlation_id=task.correlation_id)
         self.audit("task_started", {"goal": goal}, task_id=task.task_id, correlation_id=task.correlation_id)
@@ -158,7 +171,15 @@ class OrchestratorAgent(BaseAgent):
             try:
                 snap = self.vision.observe(session_id, force_refresh=True, correlation_id=task.correlation_id)
                 self.security.inspect_snapshot_for_injection(snap, task_id=task.task_id, correlation_id=task.correlation_id)
-            except Exception:
+            except Exception as exc:
+                _log.warning("start_task_observe_failed", extra={"data": {"task_id": task.task_id, "error": str(exc)}})
+                self.audit(
+                    "observe_warning",
+                    {"phase": "planning", "error": str(exc)},
+                    task_id=task.task_id,
+                    correlation_id=task.correlation_id,
+                    status="warning",
+                )
                 snap = None
             task.plan = self.planning.create_plan(
                 goal,
@@ -402,7 +423,25 @@ class OrchestratorAgent(BaseAgent):
             task.error = f"Erro inesperado no orquestrador: {exc}"
             task.summary = task.error
         finally:
-            task.token_usage = self.provider_router.total_usage
+            cur_usage = self.provider_router.total_usage
+            with self._lock:
+                base_u = self._usage_baselines.get(task.task_id)
+                if task.status != TaskStatus.AWAITING_APPROVAL:
+                    self._usage_baselines.pop(task.task_id, None)
+            if base_u is not None:
+                task.token_usage = TokenUsage(
+                    prompt_tokens=max(0, cur_usage.prompt_tokens - base_u.prompt_tokens),
+                    completion_tokens=max(0, cur_usage.completion_tokens - base_u.completion_tokens),
+                    total_tokens=max(0, cur_usage.total_tokens - base_u.total_tokens),
+                    estimated_cost_usd=round(max(0.0, cur_usage.estimated_cost_usd - base_u.estimated_cost_usd), 6),
+                )
+            else:
+                task.token_usage = TokenUsage(
+                    prompt_tokens=cur_usage.prompt_tokens,
+                    completion_tokens=cur_usage.completion_tokens,
+                    total_tokens=cur_usage.total_tokens,
+                    estimated_cost_usd=cur_usage.estimated_cost_usd,
+                )
             if task.status != TaskStatus.AWAITING_APPROVAL:
                 task.ended_at = time.time()
                 task.duration_s = max(0.0, task.ended_at - task.started_at)
@@ -516,8 +555,18 @@ class OrchestratorAgent(BaseAgent):
                     task.actions.append(prep_rec)
                     if prep_rec.result.get("session_id"):
                         session_id = str(prep_rec.result["session_id"])
-                except Exception:
-                    pass
+                except Exception as prep_exc:
+                    _log.warning(
+                        "recovery_preparatory_action_failed",
+                        extra={"data": {"task_id": task.task_id, "step_id": prep_step.step_id, "error": str(prep_exc)}},
+                    )
+                    self.audit(
+                        "recovery_prep_failed",
+                        {"step_id": prep_step.step_id, "action": prep_step.action, "error": str(prep_exc)},
+                        task_id=task.task_id,
+                        correlation_id=task.correlation_id,
+                        status="warning",
+                    )
 
             if recovery_dec.adjusted_parameters:
                 step.parameters.update(recovery_dec.adjusted_parameters)

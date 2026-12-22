@@ -13,12 +13,48 @@ import urllib.request
 from typing import Any
 
 from win_gui_agent import __version__
-from win_gui_agent.compare_builds import compare_builds
-from win_gui_agent.daemon import serve
-from win_gui_agent.doctor import format_doctor_text, run_doctor
-from win_gui_agent.recorder import record_human_session
-from win_gui_agent.runner import run_scenario
-from win_gui_agent.sandboxes import prune_orphans
+
+
+def compare_builds(*args: Any, **kwargs: Any) -> Any:
+    from win_gui_agent.compare_builds import compare_builds as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def serve(*args: Any, **kwargs: Any) -> Any:
+    from win_gui_agent.daemon import serve as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def format_doctor_text(*args: Any, **kwargs: Any) -> Any:
+    from win_gui_agent.doctor import format_doctor_text as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def run_doctor(*args: Any, **kwargs: Any) -> Any:
+    from win_gui_agent.doctor import run_doctor as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def record_human_session(*args: Any, **kwargs: Any) -> Any:
+    from win_gui_agent.recorder import record_human_session as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def run_scenario(*args: Any, **kwargs: Any) -> Any:
+    from win_gui_agent.runner import run_scenario as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def prune_orphans(*args: Any, **kwargs: Any) -> Any:
+    from win_gui_agent.sandboxes import prune_orphans as _fn
+
+    return _fn(*args, **kwargs)
 
 
 _ACTIVE_BASE_URL: str = ""
@@ -155,11 +191,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1).")
     sp.add_argument("--port", type=int, default=18766, help="HTTP port for Studio Web UI (default 18766).")
     sp.add_argument("--auth-token", default="", help="Optional Bearer token.")
+    sp.add_argument("--workspace", default="", help="Optional workspace directory for memory, logs, and sandbox files.")
+    sp.add_argument("--preview", action="store_true", help="Enable iframe/reverse-proxy preview headers.")
 
     sp = sub.add_parser("agent", help="Plan or run a natural-language autonomous task via WinGuiPlatform.")
-    sp.add_argument("goal", help="Natural-language automation goal.")
+    sp.add_argument("goal", nargs="?", default="", help="Natural-language automation goal.")
+    sp.add_argument("--goal", dest="goal_opt", default="", help="Natural-language automation goal (flag alternative).")
     sp.add_argument("--plan-only", action="store_true", help="Generate and print structured TaskPlan without executing.")
     sp.add_argument("--security-mode", choices=["read_only", "test_sandbox", "interactive", "admin"], default="interactive")
+    sp.add_argument("--workspace", default="", help="Optional workspace directory.")
+    sp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (always JSON for agent command).")
 
     sp = sub.add_parser("preview", help="Open floating non-stealing Picture-in-Picture (PiP) monitor or browser live stream.")
     _add_session_opts(sp)
@@ -711,22 +752,33 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "studio":
         from win_gui_agent.studio_server import serve_studio
 
-        serve_studio(host=args.host, port=args.port, auth_token=args.auth_token)
+        serve_studio(
+            host=args.host,
+            port=args.port,
+            auth_token=args.auth_token,
+            workspace_dir=args.workspace or None,
+            preview_mode=bool(args.preview),
+        )
         return 0
     if args.cmd == "agent":
         from win_gui_agent.config import WinGuiSettings
         from win_gui_agent.platform import WinGuiPlatform
 
+        effective_goal = (args.goal_opt or args.goal or "").strip()
+        if not effective_goal:
+            print(json.dumps({"error": "Informe o objetivo via argumento posicional ou --goal."}, ensure_ascii=False))
+            return 2
+
         settings = WinGuiSettings.load(cli_overrides={"security_mode": args.security_mode})
-        plat = WinGuiPlatform(settings=settings)
+        plat = WinGuiPlatform(settings=settings, workspace_root=args.workspace or None)
         try:
             if args.plan_only:
-                plan = plat.orchestrator.plan_task(args.goal)
+                plan = plat.orchestrator.plan_task(effective_goal)
                 print(json.dumps(plan.to_dict(), ensure_ascii=False, indent=2))
                 return 0
-            task = plat.orchestrator.start_task(args.goal)
+            task = plat.orchestrator.start_task(effective_goal)
             print(json.dumps(task.to_dict(), ensure_ascii=False, indent=2))
-            return 0 if str(task.status) == "completed" else 2
+            return 0 if str(task.status).upper() == "COMPLETED" else 2
         finally:
             plat.shutdown()
 

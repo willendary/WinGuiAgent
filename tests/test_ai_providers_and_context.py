@@ -32,7 +32,7 @@ class _MockAIHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         cl = int(self.headers.get("Content-Length") or "0")
         body = json.loads(self.rfile.read(cl).decode("utf-8")) if cl > 0 else {}
-        if self.path.endswith("/error500"):
+        if "/error500" in self.path:
             self.send_response(500)
             self.end_headers()
             self.wfile.write(b'{"error":"upstream failed"}')
@@ -112,13 +112,16 @@ class TestAIProvidersAndContext(unittest.TestCase):
             self.assertIn("ok", img_resp.text)
 
     def test_provider_http_error_raises_retryable_provider_error(self) -> None:
-        bad = OpenAICompatibleProvider(AIProviderConfig(provider="openai", base_url=f"{self.base}/error500"))
-        # Pointing to /error500/chat/completions triggers 404 or direct error; check unreachable port for network failure
+        bad = OpenAICompatibleProvider(AIProviderConfig(provider="openai", base_url=f"{self.base}/error500", timeout_s=2.0))
+        with self.assertRaises(ProviderError) as ctx_500:
+            bad.generate_text("ping")
+        self.assertTrue(ctx_500.exception.retryable)
+        self.assertIn("500", str(ctx_500.exception))
+
         unreachable = OpenAICompatibleProvider(AIProviderConfig(provider="openai", base_url="http://127.0.0.1:1", timeout_s=1.0))
-        with self.assertRaises(ProviderError) as ctx:
+        with self.assertRaises(ProviderError) as ctx_net:
             unreachable.generate_text("ping")
-        self.assertTrue(ctx.exception.retryable)
-        self.assertIsNotNone(bad)
+        self.assertTrue(ctx_net.exception.retryable)
 
     def test_provider_router_per_role_configuration(self) -> None:
         default_cfg = AIProviderConfig(provider="openai", model="gpt-4o-mini", base_url=self.base)
